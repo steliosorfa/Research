@@ -222,11 +222,11 @@ def smiles_to_graph_3d(smiles: str):
     for bond_idx, (src, dst) in enumerate(edge_pairs):
         neighbor_bond_ids = np.where(edge_pairs[:, 1] == src)[0]
         for nb_idx in neighbor_bond_ids:
-            if nb_idx == bond_idx:
+            if nb_idx // 2 == bond_idx // 2:
                 continue
             nb_src, nb_dst = edge_pairs[nb_idx]
             super_edges.append([nb_idx, bond_idx])
-            vec1 = atom_poses[src]   - atom_poses[dst]
+            vec1 = atom_poses[dst] - atom_poses[src]
             vec2 = atom_poses[nb_src] - atom_poses[nb_dst]
             bond_angles.append(get_angle(vec1, vec2))
 

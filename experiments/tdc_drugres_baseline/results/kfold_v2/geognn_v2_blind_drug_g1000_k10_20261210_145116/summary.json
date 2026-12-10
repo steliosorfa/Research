@@ -1,0 +1,53 @@
+{
+  "group": "geognn_v2_blind_drug_g1000_k10",
+  "split_type": "blind_drug",
+  "n_folds": 10,
+  "seeds": [
+    44
+  ],
+  "top_k_genes": 1000,
+  "n_runs": 1,
+  "aggregate": {
+    "test_pcc_mean": 0.5116698096682394,
+    "test_pcc_std": 0.0,
+    "test_pcc_min": 0.5116698096682394,
+    "test_pcc_max": 0.5116698096682394,
+    "test_spm_mean": 0.44898228813872826,
+    "test_spm_std": 0.0,
+    "test_spm_min": 0.44898228813872826,
+    "test_spm_max": 0.44898228813872826,
+    "test_rmse_mean": 2.3437544374627595,
+    "test_rmse_std": 0.0,
+    "test_rmse_min": 2.3437544374627595,
+    "test_rmse_max": 2.3437544374627595,
+    "test_r2_mean": 0.1968560905006267,
+    "test_r2_std": 0.0,
+    "test_r2_min": 0.1968560905006267,
+    "test_r2_max": 0.1968560905006267,
+    "test_mae_mean": 1.8105957744145746,
+    "test_mae_std": 0.0,
+    "test_mae_min": 1.8105957744145746,
+    "test_mae_max": 1.8105957744145746
+  },
+  "variance_decomposition": {},
+  "per_run": [
+    {
+      "fold": 0,
+      "seed": 44,
+      "group_col": "canon",
+      "n_train": 220185,
+      "n_val": 27867,
+      "n_test": 27584,
+      "n_train_groups": 333,
+      "n_val_groups": 40,
+      "n_test_groups": 43,
+      "best_epoch": 5,
+      "n_epochs": 5,
+      "test_rmse": 2.3437544374627595,
+      "test_mae": 1.8105957744145746,
+      "test_pcc": 0.5116698096682394,
+      "test_spm": 0.44898228813872826,
+      "test_r2": 0.1968560905006267
+    }
+  ]
+}

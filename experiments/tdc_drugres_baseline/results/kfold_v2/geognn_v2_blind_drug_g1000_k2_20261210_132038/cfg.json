@@ -1,0 +1,32 @@
+{
+  "run_tag": "geognn_v2",
+  "data_dir": "/home/stelios/Desktop/Courses/Research/experiments/tdc_drugres_baseline/dataset",
+  "split_type": "blind_drug",
+  "n_folds": 2,
+  "seeds": [
+    44
+  ],
+  "folds_to_run": [],
+  "top_k_genes": 1000,
+  "use_dataset_flag": true,
+  "z_dim": 128,
+  "drug_hidden": 256,
+  "cell_hidden": 512,
+  "dropout": 0.2,
+  "batch_size": 128,
+  "lr": 0.0001,
+  "weight_decay": 0.0001,
+  "epochs": 5,
+  "patience": 20,
+  "min_delta": 1e-05,
+  "num_workers": 4,
+  "device": "cuda",
+  "use_wandb": false,
+  "wandb_project": "drp-gdsc12",
+  "wandb_entity": null,
+  "wandb_mode": "online",
+  "cache_dir": "/home/stelios/Desktop/Courses/Research/experiments/tdc_drugres_baseline/cache",
+  "graph_cache_file": "geognn3d_by_smiles.pt",
+  "results_dir": "/home/stelios/Desktop/Courses/Research/experiments/tdc_drugres_baseline/results/kfold_v2",
+  "best_ckpt": "best_model.pt"
+}

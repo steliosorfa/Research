@@ -1,0 +1,16 @@
+{
+  "fold": 7,
+  "group_col": "Drug_ID",
+  "n_train": 141114,
+  "n_val": 17781,
+  "n_test": 17485,
+  "n_train_groups": 167,
+  "n_val_groups": 20,
+  "n_test_groups": 20,
+  "best_epoch": 9,
+  "n_epochs_run": 29,
+  "best_val_rmse": 2.9661028385162354,
+  "best_val_pearson": 0.4830646254845628,
+  "test_rmse": 2.1828150749206543,
+  "test_pearson": 0.614657319762056
+}

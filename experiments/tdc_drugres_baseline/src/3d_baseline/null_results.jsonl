@@ -1,0 +1,5 @@
+{"split_type": "blind_drug", "split_seed": 0, "n_test": 17834, "global_mean_rmse": 2.7434, "cellmean_rmse": 2.6573, "cellmean_pcc": 0.2492}
+{"split_type": "blind_drug", "split_seed": 1, "n_test": 17182, "global_mean_rmse": 2.8491, "cellmean_rmse": 2.7776, "cellmean_pcc": 0.2439}
+{"split_type": "blind_drug", "split_seed": 2, "n_test": 19017, "global_mean_rmse": 2.8764, "cellmean_rmse": 2.8218, "cellmean_pcc": 0.2017}
+{"split_type": "blind_drug", "split_seed": 3, "n_test": 19988, "global_mean_rmse": 2.5559, "cellmean_rmse": 2.5006, "cellmean_pcc": 0.2161}
+{"split_type": "blind_drug", "split_seed": 4, "n_test": 18261, "global_mean_rmse": 2.7085, "cellmean_rmse": 2.599, "cellmean_pcc": 0.286}

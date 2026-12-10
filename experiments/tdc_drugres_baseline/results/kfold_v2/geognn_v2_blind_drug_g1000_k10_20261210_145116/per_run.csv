@@ -1,0 +1,2 @@
+fold,seed,group_col,n_train,n_val,n_test,n_train_groups,n_val_groups,n_test_groups,best_epoch,n_epochs,test_rmse,test_mae,test_pcc,test_spm,test_r2
+0,44,canon,220185,27867,27584,333,40,43,5,5,2.3437544374627595,1.8105957744145746,0.5116698096682394,0.44898228813872826,0.1968560905006267

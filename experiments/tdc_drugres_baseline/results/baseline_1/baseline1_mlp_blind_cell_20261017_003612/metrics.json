@@ -1,0 +1,18 @@
+{
+  "run_id": "baseline1_mlp_blind_cell_20261017_003612",
+  "split_type": "blind_cell",
+  "seed": 44,
+  "n_samples": 177310,
+  "n_train": 141930,
+  "n_val": 17898,
+  "n_test": 17482,
+  "n_unique_drugs": 208,
+  "n_train_groups": 766,
+  "n_test_groups": 96,
+  "group_overlap": 0,
+  "best_epoch": 5,
+  "best_val_rmse": 1.2651416063308716,
+  "best_val_pearson": 0.8857617594095488,
+  "test_rmse": 1.3052295446395874,
+  "test_pearson": 0.8792252138061992
+}

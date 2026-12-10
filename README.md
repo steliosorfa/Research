@@ -124,3 +124,6 @@ python src/baseline_1/baseline1.py
 python src/baseline_2/baseline2_gine.py
 python src/3d_baseline/3d_baseline_tuned.py
 ```
+---
+
+Για εγκατάσταση, μεταφορά δεδομένων και εκτέλεση στο cluster: [docs/SETUP.md](docs/SETUP.md)

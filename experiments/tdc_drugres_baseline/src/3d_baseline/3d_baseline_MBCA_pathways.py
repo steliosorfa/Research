@@ -6,7 +6,6 @@ import random
 import time
 import csv
 from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any
 
 import numpy as np
 import torch
@@ -16,7 +15,7 @@ from torch.utils.data import Dataset
 import matplotlib.pyplot as plt
 
 from rdkit import Chem
-from rdkit.Chem import AllChem, DataStructs
+from rdkit.Chem import AllChem
 from tdc.multi_pred import DrugRes
 
 from sklearn.model_selection import train_test_split, GroupShuffleSplit
@@ -24,12 +23,11 @@ from sklearn.model_selection import train_test_split, GroupShuffleSplit
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 import torch.nn.functional as F
-from torch_geometric.nn import GINEConv, global_mean_pool as gap, global_max_pool as gmp
+from torch_geometric.nn import GINEConv
 from torch_geometric.nn import BatchNorm
 from torch_geometric.utils import to_dense_batch
-from torch.optim.lr_scheduler import LambdaLR
 
-
+import wandb
 
 
 # ----------------------------
@@ -58,7 +56,7 @@ def save_cfg_yaml(cfg_dict: dict, path: str) -> None:
 # ══════════════════════════════════════════
 @dataclass
 class Config:
-    run_tag: str = "final_3d_geognn_MBCA_reduce_capacity"  # used in results dir
+    run_tag: str = "reactome_pathA_text_pathB"   # used in results dir
     dataset_name: str = "GDSC1"
 
     # ── Split strategy ──────────────────────────────────────────────
@@ -73,12 +71,12 @@ class Config:
     z_dim: int = 128
     drug_hidden: int = 256
     cell_hidden: int = 512
-    dropout: float = 0.4 # ΝΕΟ
+    dropout: float = 0.4
 
     # Training — unified across all models
     seed: int = 44
-    batch_size: int = 256 #ΝΕΟ
-    lr: float = 1e-4 #ΝΕΟ
+    batch_size: int = 256
+    lr: float = 1e-4
     weight_decay: float = 1e-4
     epochs: int = 80
     patience: int = 20
@@ -94,10 +92,20 @@ class Config:
     results_dir: str = ""
     best_ckpt: str = "best_model.pt"
 
-    #new_mbca
+    # MBCA
     mbca_d_model:  int = 64
     mbca_heads:    int = 4
-    cell_n_tokens: int = 10
+
+    # ── NEW: cell encoder (Αρχιτεκτονική 1) ─────────────────────────
+    use_text:        bool  = True    # FiLM με τα Reactome text embeddings (False -> learned ID)
+    use_raw:         bool  = True    # Δρόμος Β (PCA όλων των γονιδίων -> raw tokens)
+    units_per_pw:    int   = 4       # k νευρώνες ανά pathway στο masked layer
+    n_pcs:           int   = 256     # κύριες συνιστώσες για τον Δρόμο Β (fit μόνο στις train cell lines)
+    raw_hidden:      int   = 128
+    raw_tokens:      int   = 2       # R
+    branch_dropout:  float = 0.3     # πιθανότητα να «κρυφτούν» τα raw tokens στο training
+    gene_dropout:    float = 0.1     # input dropout στα γονίδια του Δρόμου Α
+    cell_dropout:    float = 0.1     # dropout μέσα στον cell encoder
 
 
 # ----------------------------
@@ -216,10 +224,11 @@ def smiles_to_graph_3d(smiles: str):
 # Dataset
 # ----------------------------
 class DrugResGraphDataset(Dataset):
-    def __init__(self, atom_graphs, bond_graphs, cell_expr, y):
+    """CHANGED: επιστρέφει τον δείκτη της cell line (γραμμή του X_cells), όχι το διάνυσμα expression."""
+    def __init__(self, atom_graphs, bond_graphs, cell_idx, y):
         self.atom_graphs = atom_graphs
         self.bond_graphs = bond_graphs
-        self.cell_expr   = cell_expr
+        self.cell_idx    = cell_idx
         self.y           = y
 
     def __len__(self):
@@ -227,37 +236,111 @@ class DrugResGraphDataset(Dataset):
 
     def __getitem__(self, idx):
         return (self.atom_graphs[idx], self.bond_graphs[idx],
-                torch.from_numpy(self.cell_expr[idx]),
+                torch.tensor(self.cell_idx[idx], dtype=torch.long),
                 torch.tensor(self.y[idx], dtype=torch.float32).view(1))
 
-# ----------------------------
-# PathwayCellTokenizer
-# ----------------------------
 
-class PathwayCellTokenizer(nn.Module):
+# ----------------------------
+# NEW: Cell encoder (Αρχιτεκτονική 1)
+# ----------------------------
+class SparsePathwayLayer(nn.Module):
     """
-    Mean-pool member-gene expression per pathway, then project to d_model
-    and add a learned pathway identity embedding.
-    Input : x_cell [B, G]
-    Output: tokens [B, P, d_model], mask=None (all tokens are real)
+    Δρόμος Α: κάθε pathway p έχει k νευρώνες που βλέπουν ΜΟΝΟ τα γονίδια του p.
+        h[b, p, j] = GELU( Σ_{g ∈ p} W[(p,g), j] · x[b, g] + bias[p, j] )
+    Υλοποίηση sparse: ένα βάρος ανά ζεύγος (pathway, γονίδιο), όχι dense πίνακας P·k × G.
+    Input : x [B, G_A]      Output: h [B, P, k]
     """
-    def __init__(self, pathway_mask: torch.Tensor, d_model: int):
+    def __init__(self, pathway_mask: torch.Tensor, k: int):
         super().__init__()
-        # pathway_mask: [P, G] float
-        self.register_buffer("mask", pathway_mask)
-        counts = pathway_mask.sum(dim=1, keepdim=True).clamp(min=1.0)   # [P, 1]
-        self.register_buffer("counts", counts)
+        P = pathway_mask.size(0)
+        p_idx, g_idx = pathway_mask.nonzero(as_tuple=True)          # ζεύγη (pathway, γονίδιο)
+        n_per_p = pathway_mask.sum(1).clamp(min=1)                   # [P]
+        self.register_buffer("p_idx", p_idx)
+        self.register_buffer("g_idx", g_idx)
+        self.P, self.k = P, k
+        # αρχικοποίηση ~ N(0, 1/n_p): κάθε νευρώνας ξεκινά με έξοδο ~ μοναδιαίας κλίμακας
+        self.W    = nn.Parameter(torch.randn(len(p_idx), k) / n_per_p[p_idx].sqrt().unsqueeze(1))
+        self.bias = nn.Parameter(torch.zeros(P, k))
 
-        self.proj     = nn.Linear(1, d_model)
-        self.path_emb = nn.Parameter(torch.randn(pathway_mask.size(0), d_model) * 0.02)
+    def forward(self, x):                                            # [B, G_A]
+        contrib = x[:, self.g_idx].unsqueeze(-1) * self.W            # [B, E, k]
+        out = x.new_zeros(x.size(0), self.P, self.k)
+        out.index_add_(1, self.p_idx, contrib)                       # Σ ανά pathway
+        return F.gelu(out + self.bias)                               # [B, P, k]
 
-    def forward(self, x_cell):                                          # [B, G]
-        pooled = (x_cell @ self.mask.t()) / self.counts.t()             # [B, P]
-        tok    = self.proj(pooled.unsqueeze(-1)) + self.path_emb.unsqueeze(0)
-        return tok, None                                                # [B, P, d_model], no padding mask
+
+class CellEncoder(nn.Module):
+    """
+    Δρόμος Α : masked layer (Reactome) -> U·h_p -> FiLM με το text embedding t_p -> P tokens
+    Δρόμος Β : PCA(όλα τα γονίδια) -> MLP -> R raw tokens  (branch dropout στο training)
+    Έξοδος   : tokens [B, P(+R), d], mask [B, P(+R)] (True = πραγματικό token)
+    """
+    def __init__(self, X_path, X_pca, pathway_mask, text_emb, cfg: Config):
+        super().__init__()
+        d = cfg.mbca_d_model
+        P = pathway_mask.size(0)
+        self.P, self.use_text, self.use_raw = P, cfg.use_text, cfg.use_raw
+        self.branch_dropout = cfg.branch_dropout
+
+        # δεδομένα ανά cell line (z-scored), πάνε στη GPU μαζί με το μοντέλο
+        self.register_buffer("X_path", X_path)                       # [C, G_A]
+        self.gene_drop = nn.Dropout(cfg.gene_dropout)
+
+        # ── Δρόμος Α ──
+        self.pw_layer = SparsePathwayLayer(pathway_mask, cfg.units_per_pw)
+        self.U        = nn.Linear(cfg.units_per_pw, d)               # κοινό για όλα τα pathways
+
+        if self.use_text:
+            self.register_buffer("T", text_emb)                      # [P, 768], centered + normalized
+            self.W_gamma = nn.Linear(text_emb.size(1), d)
+            self.W_beta  = nn.Linear(text_emb.size(1), d)
+            nn.init.zeros_(self.W_gamma.weight); nn.init.zeros_(self.W_gamma.bias)   # γ = 1 στην αρχή
+            self.delta = nn.Parameter(torch.zeros(P, d))             # learned διόρθωση πάνω στο text
+        else:
+            self.pw_id = nn.Parameter(torch.randn(P, d) * 0.02)      # learned ID (ablation χωρίς text)
+        self.ln_pw = nn.LayerNorm(d)
+
+        # ── Δρόμος Β ──
+        if self.use_raw:
+            self.register_buffer("X_pca", X_pca)                     # [C, n_pcs]
+            self.R = cfg.raw_tokens
+            self.raw_mlp = nn.Sequential(
+                nn.Linear(X_pca.size(1), cfg.raw_hidden), nn.LayerNorm(cfg.raw_hidden), nn.GELU(),
+                nn.Dropout(cfg.cell_dropout), nn.Linear(cfg.raw_hidden, self.R * d))
+            self.ln_raw = nn.LayerNorm(d)
+
+        self.type_emb = nn.Parameter(torch.randn(2, d) * 0.02)       # 0 = pathway, 1 = raw
+        self.drop     = nn.Dropout(cfg.cell_dropout)
+
+    def forward(self, cell_ids):                                     # [Bu] δείκτες cell lines
+        # ── Δρόμος Α ──
+        x  = self.gene_drop(self.X_path[cell_ids])                   # [Bu, G_A]
+        h  = self.pw_layer(x)                                        # [Bu, P, k]
+        a  = self.U(h)                                               # [Bu, P, d]
+        if self.use_text:
+            gamma = 1.0 + self.W_gamma(self.T)                       # [P, d]
+            beta  = self.W_beta(self.T) + self.delta                 # [P, d]
+            tok_p = gamma.unsqueeze(0) * a + beta.unsqueeze(0)
+        else:
+            tok_p = a + self.pw_id.unsqueeze(0)
+        tok_p = self.drop(self.ln_pw(tok_p)) + self.type_emb[0]
+        mask  = torch.ones(tok_p.shape[:2], dtype=torch.bool, device=tok_p.device)
+
+        if not self.use_raw:
+            return tok_p, mask
+
+        # ── Δρόμος Β ──
+        r = self.raw_mlp(self.X_pca[cell_ids]).view(-1, self.R, tok_p.size(-1))   # [Bu, R, d]
+        r = self.drop(self.ln_raw(r)) + self.type_emb[1]
+        r_mask = torch.ones(r.shape[:2], dtype=torch.bool, device=r.device)
+        if self.training and self.branch_dropout > 0:
+            keep = torch.rand(r.size(0), 1, device=r.device) >= self.branch_dropout
+            r_mask = r_mask & keep                                   # κρύβει ΟΛΑ τα raw tokens του κυττάρου
+        return torch.cat([tok_p, r], dim=1), torch.cat([mask, r_mask], dim=1)
+
 
 # ----------------------------
-# Geometric Drug Encoder (A2A + B2B GINE)
+# Geometric Drug Encoder (A2A + B2B GINE) — UNCHANGED
 # ----------------------------
 class DrugGeoEncoder(nn.Module):
     def __init__(self, atom_feat_dim: int, bond_feat_dim: int,
@@ -292,10 +375,9 @@ class DrugGeoEncoder(nn.Module):
         self.bn_b  = BatchNorm(hidden_dim)
         self.bn_b2 = BatchNorm(hidden_dim)
 
-        self.dropout  = nn.Dropout(dropout)
-        self.proj_atom  = nn.Linear(hidden_dim, d_model)   # NEW
-        self.proj_bond  = nn.Linear(hidden_dim, d_model)
-        #self.out_proj = nn.Linear(hidden_dim * 2, z_dim)
+        self.dropout   = nn.Dropout(dropout)
+        self.proj_atom = nn.Linear(hidden_dim, d_model)
+        self.proj_bond = nn.Linear(hidden_dim, d_model)
 
     def forward(self, atom_graph, bond_graph):
         # A2A
@@ -303,47 +385,23 @@ class DrugGeoEncoder(nn.Module):
         ea = self.edge_proj_a(atom_graph.edge_attr)
         xa = self.dropout(F.relu(self.bn1(self.gin1(xa, atom_graph.edge_index, ea))))
         xa = self.dropout(F.relu(self.bn2(self.gin2(xa, atom_graph.edge_index, ea))))
-        #h_atom = gmp(xa, atom_graph.batch)
-        atom_tokens , atom_mask = to_dense_batch(xa, atom_graph.batch)
-        atom_tokens = self.proj_atom(atom_tokens)                      
+        atom_tokens, atom_mask = to_dense_batch(xa, atom_graph.batch)
+        atom_tokens = self.proj_atom(atom_tokens)
 
         # B2B
         xb = self.bond_node_proj(bond_graph.x)
         eb = self.edge_proj_b(bond_graph.edge_attr)
         xb = self.dropout(F.relu(self.bn_b(self.gin_b1(xb, bond_graph.edge_index, eb))))
         xb = self.dropout(F.relu(self.bn_b2(self.gin_b2(xb, bond_graph.edge_index, eb))))
-        # h_bond = gmp(xb, bond_graph.batch)
-        bond_tokens , bond_mask = to_dense_batch(xb, bond_graph.batch)
+        bond_tokens, bond_mask = to_dense_batch(xb, bond_graph.batch)
         bond_tokens = self.proj_bond(bond_tokens)
 
-        #h_geo = F.relu(self.out_proj(torch.cat([h_atom, h_bond], dim=1)))
         return atom_tokens, atom_mask, bond_tokens, bond_mask
 
+
 # ----------------------------
-# Model
+# MBCA — UNCHANGED
 # ----------------------------
-class MLP(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.BatchNorm1d(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.BatchNorm1d(hidden_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim // 2, output_dim),
-        )
-
-    def forward(self, x):
-        return self.net(x)
-
-#----------------------------
-# MBCA 
-#---------------------------
-
 class MBCABlock(nn.Module):
     def __init__(self, d_model, num_heads, dropout, ff_mult=2):
         super().__init__()
@@ -364,7 +422,7 @@ class MBCABlock(nn.Module):
             drug_tok, cell_tok, cell_tok,
             key_padding_mask=cell_kp,
             need_weights=return_attn,
-            average_attn_weights=False,        # keep per-head
+            average_attn_weights=False,
         )
         drug_tok = self.ln_d1(drug_tok + d_upd)
         drug_tok = self.ln_d2(drug_tok + self.ffn_d(drug_tok))
@@ -389,11 +447,12 @@ def masked_mean(tokens, mask):
     m = mask.float().unsqueeze(-1)
     return (tokens * m).sum(dim=1) / m.sum(dim=1).clamp(min=1)
 
-#----------------------------
+
+# ----------------------------
 # Model
-#---------------------------
+# ----------------------------
 class DrugResponsePredictor(nn.Module):
-    def __init__(self, cell_in: int, cfg: Config, pathway_mask: torch.Tensor):
+    def __init__(self, cfg: Config, X_path, X_pca, pathway_mask, text_emb):
         super().__init__()
         d_model = cfg.mbca_d_model
 
@@ -401,9 +460,8 @@ class DrugResponsePredictor(nn.Module):
             atom_feat_dim=9, bond_feat_dim=6,
             hidden_dim=cfg.drug_hidden, d_model=d_model, dropout=cfg.dropout)
 
-        # Swap ChunkedCellTokenizer → PathwayCellTokenizer
-        self.cell_tokenizer = PathwayCellTokenizer(
-            pathway_mask=pathway_mask, d_model=d_model)
+        # CHANGED: PathwayCellTokenizer -> CellEncoder
+        self.cell_encoder = CellEncoder(X_path, X_pca, pathway_mask, text_emb, cfg)
 
         self.mbca_atom = MBCABlock(d_model, cfg.mbca_heads, cfg.dropout)
         self.mbca_bond = MBCABlock(d_model, cfg.mbca_heads, cfg.dropout)
@@ -417,11 +475,15 @@ class DrugResponsePredictor(nn.Module):
             nn.Linear(cfg.z_dim // 2, 1),
         )
 
-    def forward(self, atom_graph, bond_graph, x_cell):
-        # UNCHANGED — the fact that x_cell is now [B, 4044] and produces [B, 50, d_model] tokens
-        # is entirely encapsulated in the new tokenizer
+    def encode_cells(self, cell_idx):
+        """NEW: ο cell encoder τρέχει μία φορά ανά ΜΟΝΑΔΙΚΗ cell line του batch."""
+        uniq, inv = torch.unique(cell_idx, return_inverse=True)
+        tok_u, mask_u = self.cell_encoder(uniq)
+        return tok_u[inv], mask_u[inv]
+
+    def forward(self, atom_graph, bond_graph, cell_idx):
         atom_tok, atom_m, bond_tok, bond_m = self.drug_gnn(atom_graph, bond_graph)
-        cell_tok, cell_m                   = self.cell_tokenizer(x_cell)
+        cell_tok, cell_m                   = self.encode_cells(cell_idx)
 
         atom_upd, cell_from_atom = self.mbca_atom(atom_tok, atom_m, cell_tok, cell_m)
         bond_upd, cell_from_bond = self.mbca_bond(bond_tok, bond_m, cell_tok, cell_m)
@@ -434,10 +496,10 @@ class DrugResponsePredictor(nn.Module):
         return self.head(torch.cat([h_atom, h_cell_a, h_bond, h_cell_b], dim=1))
 
     @torch.no_grad()
-    def forward_with_attention(self, atom_graph, bond_graph, x_cell):
+    def forward_with_attention(self, atom_graph, bond_graph, cell_idx):
         self.eval()
         atom_tok, atom_m, bond_tok, bond_m = self.drug_gnn(atom_graph, bond_graph)
-        cell_tok, cell_m                   = self.cell_tokenizer(x_cell)
+        cell_tok, cell_m                   = self.encode_cells(cell_idx)
 
         atom_upd, cell_from_atom, attn_atom = self.mbca_atom(
             atom_tok, atom_m, cell_tok, cell_m, return_attn=True)
@@ -451,11 +513,12 @@ class DrugResponsePredictor(nn.Module):
         y_hat    = self.head(torch.cat([h_atom, h_cell_a, h_bond, h_cell_b], dim=1))
 
         return y_hat, {
-            "atom_branch": attn_atom,   # {"d2c": [B,H,N_a,50], "c2d": [B,H,50,N_a]}
-            "bond_branch": attn_bond,   # same shapes with N_b
+            "atom_branch": attn_atom,   # {"d2c": [B,H,N_a,T], "c2d": [B,H,T,N_a]},  T = P (+R)
+            "bond_branch": attn_bond,
             "atom_mask":   atom_m,
             "bond_mask":   bond_m,
         }
+
 
 # ----------------------------
 # Metrics
@@ -477,7 +540,7 @@ def pearsonr(pred: torch.Tensor, target: torch.Tensor) -> float:
 # ----------------------------
 # Graph cache
 # ----------------------------
-def build_or_load_graph_cache(cfg: Config, smiles_list: List[str]):
+def build_or_load_graph_cache(cfg: Config, smiles_list):
     os.makedirs(cfg.cache_dir, exist_ok=True)
     cache_path = os.path.join(cfg.cache_dir, cfg.graph_cache_file)
 
@@ -557,22 +620,41 @@ def make_splits(df, cfg: Config):
 
 
 # ----------------------------
-# Train / Eval / Predict
+# Train / Eval / Predict — UNCHANGED (το 3ο στοιχείο του batch είναι πλέον cell_idx)
 # ----------------------------
 def train_one_epoch(model, loader, opt, loss_fn, device) -> float:
     model.train()
-    total, n = 0.0, 0
-    for atom_graph, bond_graph, x_cell, y in loader:
+    total, n, skipped = 0.0, 0, 0
+    for step, (atom_graph, bond_graph, cell_idx, y) in enumerate(loader):
         atom_graph = atom_graph.to(device)
         bond_graph = bond_graph.to(device)
-        x_cell     = x_cell.to(device)
+        cell_idx   = cell_idx.to(device)
         y          = y.to(device)
         opt.zero_grad(set_to_none=True)
-        loss = loss_fn(model(atom_graph, bond_graph, x_cell), y)
+
+        out = model(atom_graph, bond_graph, cell_idx)
+        if not torch.isfinite(out).all():
+            bad_w = [nm for nm, p in model.named_parameters() if not torch.isfinite(p).all()]
+            raise RuntimeError(f"[NaN] στην έξοδο, step {step}. Χαλασμένα βάρη: {bad_w[:10]}")
+
+        loss = loss_fn(out, y)
         loss.backward()
+
+        bad_g = [nm for nm, p in model.named_parameters()
+                 if p.grad is not None and not torch.isfinite(p.grad).all()]
+        if bad_g:
+            skipped += 1
+            if skipped <= 3:
+                print(f"  [NaN grad] step {step}: {bad_g[:10]}")
+            opt.zero_grad(set_to_none=True)
+            continue                                   # δεν κάνουμε step με χαλασμένα gradients
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
         opt.step()
         total += loss.item() * y.size(0); n += y.size(0)
+
+    if skipped:
+        print(f"  ⚠ παραλείφθηκαν {skipped} batches με NaN gradients")
     return total / max(n, 1)
 
 
@@ -581,12 +663,12 @@ def eval_epoch(model, loader, loss_fn, device):
     model.eval()
     total, n = 0.0, 0
     preds, targets = [], []
-    for atom_graph, bond_graph, x_cell, y in loader:
+    for atom_graph, bond_graph, cell_idx, y in loader:
         atom_graph = atom_graph.to(device)
         bond_graph = bond_graph.to(device)
-        x_cell     = x_cell.to(device)
+        cell_idx   = cell_idx.to(device)
         y          = y.to(device)
-        yh = model(atom_graph, bond_graph, x_cell)
+        yh = model(atom_graph, bond_graph, cell_idx)
         total += loss_fn(yh, y).item() * y.size(0); n += y.size(0)
         preds.append(yh.cpu()); targets.append(y.cpu())
     pred   = torch.cat(preds)
@@ -598,9 +680,9 @@ def eval_epoch(model, loader, loss_fn, device):
 def predict(model, loader, device):
     model.eval()
     preds, targets = [], []
-    for atom_graph, bond_graph, x_cell, y in loader:
+    for atom_graph, bond_graph, cell_idx, y in loader:
         yh = model(atom_graph.to(device), bond_graph.to(device),
-                   x_cell.to(device)).cpu().view(-1)
+                   cell_idx.to(device)).cpu().view(-1)
         preds.append(yh); targets.append(y.view(-1))
     return torch.cat(preds).numpy(), torch.cat(targets).numpy()
 
@@ -636,8 +718,12 @@ def save_pred_scatter(y_true, y_pred, run_dir, tag="test"):
     plt.close()
 
 
+def short(name: str, n: int = 45) -> str:
+    return name if len(name) <= n else name[:n - 1] + "…"
+
+
 def create_pathway_mask(gmt_file_path, gdsc_gene_symbols):
-    # 1. Load pathways from GMT file (format: name \t url \t gene1 \t gene2 \t ...)
+    # 1. Load pathways from GMT file (format: name \t id \t gene1 \t gene2 \t ...)
     pathways = {}
     with open(gmt_file_path, "r") as f:
         for row in csv.reader(f, delimiter="\t"):
@@ -654,7 +740,7 @@ def create_pathway_mask(gmt_file_path, gdsc_gene_symbols):
     print(f"Loaded {num_pathways} pathways.")
     print(f"Kept {num_genes} / {len(gdsc_gene_symbols)} genes with pathway membership.")
 
-    # 4. Build [P, G] float mask — use a dict lookup for O(P·avg_members) instead of O(P·G)
+    # 4. Build [P, G] float mask
     pathway_mask  = torch.zeros((num_pathways, num_genes), dtype=torch.float32)
     pathway_names = list(pathways.keys())
     gene_to_col   = {g: j for j, g in enumerate(kept_genes)}
@@ -672,21 +758,18 @@ def create_pathway_mask(gmt_file_path, gdsc_gene_symbols):
 # ----------------------------
 def main() -> None:
     cfg = Config()
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
 
     # ── Change this line to switch split strategy ──────────────────
     cfg.split_type = "blind_drug"   # "random" | "blind_drug" | "blind_cell"
     # ──────────────────────────────────────────────────────────────
 
-    # ── Absolute paths relative to project root ────────────────────
-    # Layout: <project_root>/src/3d_baseline/3d_baseline.py
-    #         <project_root>/results/3d_baseline/<run_id>/
-    #         <project_root>/cache/
     _this_file = os.path.abspath(__file__)
     _proj_root = os.path.dirname(os.path.dirname(os.path.dirname(_this_file)))
 
     cfg.cache_dir   = os.path.join(_proj_root, "cache")
     cfg.results_dir = os.path.join(_proj_root, "results", "3d_baseline")
-    # ──────────────────────────────────────────────────────────────
 
     seed_everything(cfg.seed)
     os.makedirs(cfg.cache_dir,   exist_ok=True)
@@ -694,11 +777,14 @@ def main() -> None:
     run_id  = f"{cfg.run_tag}_{cfg.split_type}_{time.strftime('%Y%m%d_%H%M%S')}"
     run_dir = os.path.join(cfg.results_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
+
+    wandb.init(project="drp-reactome", name=run_id, group=cfg.split_type,
+           config=cfg.__dict__, dir=run_dir)
+
     device  = torch.device(cfg.device)
 
     print(f"Project root : {_proj_root}")
     print(f"Run dir      : {run_dir}")
-    print(f"Cache dir    : {cfg.cache_dir}")
     print(f"Split        : {cfg.split_type}")
 
     # 1. Load data
@@ -723,78 +809,72 @@ def main() -> None:
     # 3. Unified split
     train_idx, val_idx, test_idx = make_splits(df, cfg)
 
+    # 4. Reactome pathways + text embeddings
+    gene_symbols  = list(data.get_gene_symbols())
+    GMT_PATH      = os.path.join(_proj_root, "cache", "reactome", "reactome_filtered.symbols.gmt")
+    TEXT_EMB_PATH = os.path.join(_proj_root, "cache", "reactome", "reactome_text_emb.pt")
 
+    pt_data          = torch.load(TEXT_EMB_PATH, map_location="cpu", weights_only=False)
+    pt_pathway_names = pt_data["pathway_names"]
 
-    """# 4. Gene selection on TRAIN only
-    subset_size = min(10_000, len(train_idx))
-    subset_idx  = np.random.choice(train_idx, size=subset_size, replace=False)
-    subset_expr = np.array(df.iloc[subset_idx]["Cell Line"].tolist(), dtype=np.float32)
-    gene_var    = np.var(subset_expr, axis=0)
-    TOP_K       = 1_000
-    top_indices = np.sort(np.argsort(gene_var)[-TOP_K:])
-    del subset_expr
+    kept_indices, kept_genes, pathway_mask, pathway_names = create_pathway_mask(GMT_PATH, gene_symbols)
+    assert pathway_names == pt_pathway_names, (
+        f"Mismatch στη σειρά pathways: GMT={len(pathway_names)}, .pt={len(pt_pathway_names)}")
 
-    # 5. Build cell_expr matrix
-    full_expr = df["Cell Line"].tolist()
-    n         = len(df)
-    cell_expr = np.zeros((n, TOP_K), dtype=np.float32)
-    BS = 10_000
-    for i in range(0, n, BS):
-        batch = np.array(full_expr[i:i+BS], dtype=np.float32)
-        cell_expr[i:i+BS] = batch[:, top_indices]
-    del full_expr
-    import gc; gc.collect()
+    # 5. Text embeddings: αφαίρεση μέσου όρου + κανονικοποίηση (τονίζει τις διαφορές μεταξύ pathways)
+    text_emb = pt_data["emb"].float()
+    text_emb = F.normalize(text_emb - text_emb.mean(dim=0, keepdim=True), dim=1)   # [P, 768]
 
-    # 6. Cell standardisation (TRAIN stats only)
-    tr_mean = cell_expr[train_idx].mean(axis=0, keepdims=True)
-    tr_std  = cell_expr[train_idx].std(axis=0,  keepdims=True)
+    # 6. Expression ΑΝΑ CELL LINE (όχι ανά ζεύγος) + δείκτης cell_idx ανά ζεύγος
+    cell_ids = df["Cell Line_ID"].astype(str).to_numpy()
+    uniq_cell_ids, first_row, cell_idx = np.unique(cell_ids, return_index=True, return_inverse=True)
+    X_cells = np.array(df["Cell Line"].iloc[first_row].tolist(), dtype=np.float32)   # [C, 17737]
+    assert X_cells.shape[1] == len(gene_symbols), "expression length != gene symbols"
+    print(f"Cell lines: {len(uniq_cell_ids)} | expression matrix {X_cells.shape}")
+
+    # 7. z-score με στατιστικά από τις ΜΟΝΑΔΙΚΕΣ train cell lines
+    train_cells = np.unique(cell_idx[train_idx])
+    tr_mean = X_cells[train_cells].mean(axis=0, keepdims=True)
+    tr_std  = X_cells[train_cells].std(axis=0,  keepdims=True)
     tr_std[tr_std < 1e-8] = 1.0
-    cell_expr = (cell_expr - tr_mean) / tr_std"""
+    X_cells = (X_cells - tr_mean) / tr_std
+    print(f"Train cell lines (για στατιστικά): {len(train_cells)}")
 
-    # ── Pathway-based selection (already there) ──────────
-    gene_symbols = list(data.get_gene_symbols())
-    GMT_PATH = os.path.join(_proj_root, "data", "h.all.v2026.1.Hs.symbols.gmt")
-    kept_indices, kept_genes, pathway_mask, pathway_names = create_pathway_mask(
-        GMT_PATH, gene_symbols)
-    top_indices = np.array(kept_indices)
-    TOP_K       = len(top_indices)                       # ~4044
+    # 8. Δρόμος Α: μόνο τα γονίδια των pathways
+    X_path = X_cells[:, np.array(kept_indices)]                                       # [C, 8805]
 
-    # ── 5. Build cell_expr matrix (needed for training) ───
-    full_expr = df["Cell Line"].tolist()
-    n         = len(df)
-    cell_expr = np.zeros((n, TOP_K), dtype=np.float32)
-    BS = 10_000
-    for i in range(0, n, BS):
-        batch = np.array(full_expr[i:i+BS], dtype=np.float32)
-        cell_expr[i:i+BS] = batch[:, top_indices]
-    del full_expr
-    import gc; gc.collect()
+    # 9. Δρόμος Β: PCA όλων των γονιδίων, fit ΜΟΝΟ στις train cell lines
+    n_pcs = min(cfg.n_pcs, len(train_cells) - 1)
+    _, S, Vt = np.linalg.svd(X_cells[train_cells], full_matrices=False)  # train mean = 0 μετά το z-score
+    components = Vt[:n_pcs]                                                           # [n_pcs, 17737]
+    X_pca = X_cells @ components.T                                                    # [C, n_pcs]
+    pc_std = X_pca[train_cells].std(axis=0, keepdims=True); pc_std[pc_std < 1e-8] = 1.0
+    X_pca = X_pca / pc_std
+    expl = float((S[:n_pcs] ** 2).sum() / (S ** 2).sum())
+    print(f"PCA: {n_pcs} components, explained variance (train) = {expl:.1%}")
 
-    # ── 6. Cell standardisation (TRAIN stats only) ────────
-    tr_mean = cell_expr[train_idx].mean(axis=0, keepdims=True)
-    tr_std  = cell_expr[train_idx].std(axis=0,  keepdims=True)
-    tr_std[tr_std < 1e-8] = 1.0
-    cell_expr = (cell_expr - tr_mean) / tr_std
+    # Save meta
+    torch.save({"kept_indices": np.array(kept_indices), "kept_genes": kept_genes,
+                "train_mean": tr_mean, "train_std": tr_std,
+                "pca_components": components, "pc_std": pc_std,
+                "cell_line_ids": uniq_cell_ids, "pathway_mask": pathway_mask,
+                "pathway_names": pathway_names, "gmt_path": GMT_PATH,
+                "text_emb_path": TEXT_EMB_PATH},
+               os.path.join(run_dir, "gdsc1_reactome_meta.pt"))
 
-    # ── Save meta (was already there — now works) ─────────
-    torch.save({"top_indices": top_indices, "train_mean": tr_mean, "train_std": tr_std,
-                "kept_genes": kept_genes, "pathway_mask": pathway_mask,
-                "pathway_names": pathway_names, "gmt_path": GMT_PATH},
-            os.path.join(run_dir, "gdsc1_pathway_meta.pt"))
-
-    # 7. Drug graphs (3D)
+    # 10. Drug graphs (3D)
     smiles = df["Drug"].astype(str).tolist()
     atom_graphs, bond_graphs = build_or_load_graph_cache(cfg, smiles)
 
-    # 8. Target — raw ln(IC50), no normalization
+    # 11. Target — raw ln(IC50), no normalization
     y = df["Y"].astype(float).to_numpy()
 
-    # 9. Datasets & loaders
+    # 12. Datasets & loaders
     def make_loader(idx, shuffle):
         ds = DrugResGraphDataset(
             [atom_graphs[i] for i in idx],
             [bond_graphs[i] for i in idx],
-            cell_expr[idx], y[idx])
+            cell_idx[idx], y[idx])
         return DataLoader(ds, batch_size=cfg.batch_size,
                           shuffle=shuffle, num_workers=cfg.num_workers)
 
@@ -802,35 +882,44 @@ def main() -> None:
     val_loader   = make_loader(val_idx,   shuffle=False)
     test_loader  = make_loader(test_idx,  shuffle=False)
 
-    # 10. Model
-    model = DrugResponsePredictor(cell_in=TOP_K, cfg=cfg,pathway_mask=pathway_mask).to(device)
+    # 13. Model
+    model = DrugResponsePredictor(
+        cfg,
+        X_path=torch.from_numpy(X_path).float(),
+        X_pca=torch.from_numpy(X_pca).float(),
+        pathway_mask=pathway_mask,
+        text_emb=text_emb,
+    ).to(device)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_cell   = sum(p.numel() for p in model.cell_encoder.parameters() if p.requires_grad)
+    print(f"Params: total={n_params:,} | cell encoder={n_cell:,}")
+
     opt     = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched   = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=3)
     loss_fn = nn.MSELoss()
 
-    # 11. Training loop
+    # 14. Training loop (UNCHANGED)
     best_val_rmse = float("inf")
     best_epoch    = -1
     history       = []
     pat           = 0
     best_path     = os.path.join(run_dir, cfg.best_ckpt)
 
-    WARMUP  = 5              # ignore lucky-init val scores from first N epochs (also LR-warmup length)
-    base_lr = cfg.lr         # peak LR after warmup
+    WARMUP  = 5
+    base_lr = cfg.lr
 
     def apply_warmup(epoch, opt):
-        """Linearly ramp LR from base_lr/WARMUP up to base_lr over the first WARMUP epochs."""
         if epoch <= WARMUP:
-            scale = epoch / WARMUP        # epoch=1 → 0.2×,  epoch=5 → 1.0×
+            scale = epoch / WARMUP
             for pg in opt.param_groups:
                 pg["lr"] = base_lr * scale
 
     for epoch in range(1, cfg.epochs + 1):
-        apply_warmup(epoch, opt)                                       # ← NEW: set LR before training
+        apply_warmup(epoch, opt)
         tr_loss                   = train_one_epoch(model, train_loader, opt, loss_fn, device)
         val_loss, val_rmse, val_p = eval_epoch(model, val_loader, loss_fn, device)
 
-        if epoch > WARMUP:                                             # ← NEW: only step plateau after warmup
+        if epoch > WARMUP:
             sched.step(val_loss)
 
         print(f"Epoch {epoch:02d}/{cfg.epochs} | train_loss={tr_loss:.4f} | val_loss={val_loss:.4f} | "
@@ -840,11 +929,12 @@ def main() -> None:
                         "val_loss": val_loss, "val_rmse": val_rmse,
                         "val_pearson": val_p, "lr": opt.param_groups[0]["lr"]})
 
-        # Skip checkpoint selection during warmup
+        wandb.log(history[-1], step=epoch)
+
+
         if epoch <= WARMUP:
             continue
-    
-        # Reset the best on the FIRST post-warmup epoch
+
         if epoch == WARMUP + 1:
             best_val_rmse = val_rmse
             best_epoch    = epoch
@@ -860,19 +950,17 @@ def main() -> None:
             if pat >= cfg.patience:
                 print(f"Early stopping at epoch {epoch}"); break
 
-
-
-    # 12. Save history & plots
+    # 15. Save history & plots
     with open(os.path.join(run_dir, "history.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(history[0].keys()))
         w.writeheader(); w.writerows(history)
     save_learning_plots(history, run_dir)
 
-    # 13. Load best checkpoint
+    # 16. Load best checkpoint
     ckpt = torch.load(best_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state"], strict=False)
 
-    # 14. Final evaluation on held-out TEST SET
+    # 17. Final evaluation on held-out TEST SET
     print("\n" + "="*60)
     print("FINAL EVALUATION ON HELD-OUT TEST SET")
     print("="*60)
@@ -886,11 +974,10 @@ def main() -> None:
     np.save(os.path.join(run_dir, "test_predictions.npy"), y_pred_test)
     np.save(os.path.join(run_dir, "test_targets.npy"),     y_true_test)
 
-    # Val scatter
     y_pred_val, y_true_val = predict(model, val_loader, device)
     save_pred_scatter(y_true_val, y_pred_val, run_dir, tag="val")
 
-    # 15. Metrics
+    # 18. Metrics
     best_val_pearson = history[best_epoch - 1]["val_pearson"]
 
     group_col = ("Drug_ID"        if cfg.split_type == "blind_drug" and "Drug_ID" in df.columns
@@ -915,6 +1002,12 @@ def main() -> None:
         "n_val"            : int(len(val_idx)),
         "n_test"           : int(len(test_idx)),
         "n_unique_drugs"   : int(df["Drug"].nunique()),
+        "n_cell_lines"     : int(len(uniq_cell_ids)),
+        "n_pathways"       : int(len(pathway_names)),
+        "n_pathway_genes"  : int(len(kept_indices)),
+        "n_pcs"            : int(n_pcs),
+        "pca_explained"    : expl,
+        "n_params"         : int(n_params),
         "n_train_groups"   : int(len(tr_groups)) if tr_groups else "N/A",
         "n_test_groups"    : int(len(te_groups)) if te_groups else "N/A",
         "group_overlap"    : overlap,
@@ -925,70 +1018,80 @@ def main() -> None:
         "test_pearson"     : float(test_pearson),
     }
 
-    with open(os.path.join(run_dir, "metrics.json"), "w") as f:
-        json.dump(metrics, f, indent=2)
-    save_cfg_yaml(cfg.__dict__, os.path.join(run_dir, "cfg.yaml"))
-
-    print(f"\nResults saved to: {run_dir}")
-    print(f"SUMMARY  |  split={cfg.split_type}  "
-          f"test_RMSE={test_rmse:.4f}  test_Pearson={test_pearson:.4f}")
-
     # ────────────────────────────────────────────────────────
-    # 16. Attention extraction + plots (one test batch)
+    # 19. Attention extraction + plots (one test batch)
     # ────────────────────────────────────────────────────────
-    atom_g, bond_g, x_cell, y_true = next(iter(test_loader))
-    atom_g = atom_g.to(device); bond_g = bond_g.to(device); x_cell = x_cell.to(device)
+    atom_g, bond_g, cidx, y_true = next(iter(test_loader))
+    atom_g = atom_g.to(device); bond_g = bond_g.to(device); cidx = cidx.to(device)
+    y_pred, attn = model.forward_with_attention(atom_g, bond_g, cidx)
+    P = len(pathway_names)
 
-    y_pred, attn = model.forward_with_attention(atom_g, bond_g, x_cell)
-
-    # Save raw attention for later re-analysis
     torch.save({
         "attn_atom":     {k: v.cpu() for k, v in attn["atom_branch"].items()},
         "attn_bond":     {k: v.cpu() for k, v in attn["bond_branch"].items()},
         "atom_mask":     attn["atom_mask"].cpu(),
         "bond_mask":     attn["bond_mask"].cpu(),
         "pathway_names": pathway_names,
+        "n_pathway_tokens": P,          # tokens [0, P) = pathways, [P, T) = raw (Δρόμος Β)
         "y_pred":        y_pred.cpu(),
         "y_true":        y_true.cpu(),
     }, os.path.join(run_dir, "attention_test_batch0.pt"))
 
-        # ── PLOT A: atom → pathway matrix for representative samples ──
-    d2c = attn["atom_branch"]["d2c"].cpu().float()   # [B, H, N_a, P]
+    d2c    = attn["atom_branch"]["d2c"].cpu().float()     # [B, H, N_a, T]
+    atom_m = attn["atom_mask"].cpu().float()
+    B      = d2c.size(0)
+    TOP_SHOW = 30                                         # 825 ονόματα δεν χωράνε σε άξονα
 
+    # Μερίδιο attention σε raw tokens: δείχνει αν ο Δρόμος Β «κλέβει» τη δουλειά
+    d2c_masked = d2c * atom_m.unsqueeze(1).unsqueeze(-1)
+    n_valid    = atom_m.sum(dim=1, keepdim=True).clamp(min=1)
+    per_sample = (d2c_masked.sum(dim=2) / n_valid.unsqueeze(1)).mean(dim=1)     # [B, T]
+    raw_share  = float(per_sample[:, P:].sum(dim=1).mean()) if per_sample.size(1) > P else 0.0
+    metrics["attn_share_raw_tokens"] = raw_share
+    print(f"Attention share on raw tokens (Δρόμος Β): {raw_share:.1%}  "
+          f"(ομοιόμορφο θα ήταν {max(per_sample.size(1) - P, 0) / per_sample.size(1):.1%})")
+
+    with open(os.path.join(run_dir, "metrics.json"), "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    wandb.summary.update(metrics)
+
+    save_cfg_yaml(cfg.__dict__, os.path.join(run_dir, "cfg.yaml"))
+
+    print(f"\nResults saved to: {run_dir}")
+    print(f"SUMMARY  |  split={cfg.split_type}  "
+          f"test_RMSE={test_rmse:.4f}  test_Pearson={test_pearson:.4f}")
+
+    # ── PLOT A: atom → top pathways για αντιπροσωπευτικά δείγματα ──
     for sample_idx in [0, 5, 10, 20, 50]:
+        if sample_idx >= B:
+            continue
         n_real = int(attn["atom_mask"][sample_idx].sum().item())
         if n_real == 0:
             continue
-        atom_pathway = d2c[sample_idx, :, :n_real, :].mean(dim=0)   # [N_atoms, P]
-        plt.figure(figsize=(16, max(6, n_real * 0.25)))
-        plt.imshow(atom_pathway.numpy(), aspect="auto", cmap="viridis")
-        plt.xticks(range(len(pathway_names)),
-                   [p.replace("HALLMARK_", "") for p in pathway_names],
+        atom_pw = d2c[sample_idx, :, :n_real, :P].mean(dim=0)                 # [N_atoms, P]
+        top = torch.argsort(atom_pw.mean(dim=0), descending=True)[:TOP_SHOW]
+        plt.figure(figsize=(14, max(6, n_real * 0.25)))
+        plt.imshow(atom_pw[:, top].numpy(), aspect="auto", cmap="viridis")
+        plt.xticks(range(len(top)), [short(pathway_names[i]) for i in top.tolist()],
                    rotation=90, fontsize=7)
         plt.yticks(range(n_real), [f"atom {i}" for i in range(n_real)], fontsize=8)
-        plt.title(f"Atom → pathway attention for sample {sample_idx}\n"
+        plt.title(f"Atom → top-{TOP_SHOW} pathways, sample {sample_idx}\n"
                   f"drug: {df.iloc[test_idx[sample_idx]]['Drug'][:80]}")
         plt.colorbar(label="attention weight")
         plt.tight_layout()
         plt.savefig(os.path.join(run_dir, f"attn_atom_pathway_sample{sample_idx}.png"), dpi=150)
         plt.close()
 
-    # ── PLOT B: top-15 pathways overall (fixed, uses d2c) ──
-    atom_m = attn["atom_mask"].cpu().float()
-    d2c_masked = d2c * atom_m.unsqueeze(1).unsqueeze(-1)              # zero out pad atoms
-    n_valid    = atom_m.sum(dim=1, keepdim=True).clamp(min=1)         # [B, 1]
-    per_sample_pathway = (d2c_masked.sum(dim=2) / n_valid.unsqueeze(1)).mean(dim=1)  # [B, P]
-    pw_mean = per_sample_pathway.mean(dim=0)                          # [P]
-
+    # ── PLOT B: top-15 pathways συνολικά ──
+    pw_mean = per_sample[:, :P].mean(dim=0)                                    # [P]
     top_k = 15
     order = torch.argsort(pw_mean, descending=True)[:top_k]
     plt.figure(figsize=(10, 6))
     plt.barh(range(top_k), pw_mean[order].numpy()[::-1], color="steelblue")
-    plt.axvline(1.0 / len(pathway_names), color="red", linestyle="--", linewidth=1,
-                label=f"uniform (1/{len(pathway_names)})")
-    plt.yticks(range(top_k),
-               [pathway_names[i].replace("HALLMARK_", "") for i in order.tolist()[::-1]],
-               fontsize=9)
+    plt.axvline(1.0 / per_sample.size(1), color="red", linestyle="--", linewidth=1,
+                label=f"uniform (1/{per_sample.size(1)})")
+    plt.yticks(range(top_k), [short(pathway_names[i], 60) for i in order.tolist()[::-1]], fontsize=9)
     plt.xlabel("mean attention weight (batch-averaged)")
     plt.title(f"Top-{top_k} pathways attended to by drug atoms")
     plt.legend()
@@ -996,63 +1099,39 @@ def main() -> None:
     plt.savefig(os.path.join(run_dir, "attn_top_pathways.png"), dpi=150)
     plt.close()
 
-    # ── Print atom list for reference (last sample in loop) ──
-    smi = df.iloc[test_idx[sample_idx]]["Drug"]
-    mol = Chem.MolFromSmiles(smi)
-    print(f"\nAtoms in drug {smi}:")
-    for i, atom in enumerate(mol.GetAtoms()):
-        print(f"  atom {i}: {atom.GetSymbol()}  aromatic={atom.GetIsAromatic()}  in_ring={atom.IsInRing()}")
+    # ── PLOT C / D: cell → drug attention, top pathways ──
+    for branch, mask_key, tag, cmap_step in [("atom_branch", "atom_mask", "atom", 0.35),
+                                             ("bond_branch", "bond_mask", "bond", 0.2)]:
+        c2d = attn[branch]["c2d"].cpu().float()                                # [B, H, T, N]
+        m   = attn[mask_key].cpu().float()
+        for sample_idx in [0, 5, 10, 20, 50]:
+            if sample_idx >= B:
+                continue
+            n_real = int(m[sample_idx].sum().item())
+            if n_real == 0:
+                continue
+            pw_x = c2d[sample_idx, :, :P, :n_real].mean(dim=0)                 # [P, N]
+            top  = torch.argsort(pw_x.max(dim=1).values, descending=True)[:TOP_SHOW]
+            plt.figure(figsize=(max(10, n_real * cmap_step), 10))
+            plt.imshow(pw_x[top].numpy(), aspect="auto", cmap="magma")
+            plt.yticks(range(len(top)), [short(pathway_names[i]) for i in top.tolist()], fontsize=7)
+            plt.xticks(range(n_real), [f"{tag[0]}{i}" for i in range(n_real)], rotation=90, fontsize=7)
+            plt.xlabel(f"{tag} index"); plt.ylabel("pathway")
+            plt.title(f"Cell → {tag} attention, top-{TOP_SHOW} pathways — sample {sample_idx}\n"
+                      f"drug: {df.iloc[test_idx[sample_idx]]['Drug'][:80]}")
+            plt.colorbar(label="attention weight")
+            plt.tight_layout()
+            plt.savefig(os.path.join(run_dir, f"attn_c2d_{tag}_sample{sample_idx}.png"), dpi=150)
+            plt.close()
 
     print(f"\nAttention plots saved to: {run_dir}")
-    print(f"  attn_atom_pathway_sample*.png  (per-drug atom × pathway matrix — main figure)")
-    print(f"  attn_top_pathways.png          (top-15 pathways attended overall)")
 
+    for png in ["loss_curve", "pearson_curve", "pred_vs_true_test", "attn_top_pathways"]:
+        path = os.path.join(run_dir, f"{png}.png")
+        if os.path.exists(path):
+            wandb.log({png: wandb.Image(path)})
 
-    # ── PLOT C: cell → drug attention per pathway, atom branch ──
-    c2d_atom = attn["atom_branch"]["c2d"].cpu().float()   # [B, H, P, N_a]
-
-    for sample_idx in [0, 5, 10, 20, 50]:
-        n_real = int(attn["atom_mask"][sample_idx].sum().item())
-        if n_real == 0:
-            continue
-        pathway_atom = c2d_atom[sample_idx, :, :, :n_real].mean(dim=0)   # [P, N_atoms]
-        plt.figure(figsize=(max(10, n_real * 0.35), 12))
-        plt.imshow(pathway_atom.numpy(), aspect="auto", cmap="magma")
-        plt.yticks(range(len(pathway_names)),
-                   [p.replace("HALLMARK_", "") for p in pathway_names], fontsize=7)
-        plt.xticks(range(n_real), [f"a{i}" for i in range(n_real)], rotation=90, fontsize=8)
-        plt.xlabel("atom index")
-        plt.ylabel("pathway")
-        plt.title(f"Cell → Atom attention per pathway — sample {sample_idx}\n"
-                  f"drug: {df.iloc[test_idx[sample_idx]]['Drug'][:80]}")
-        plt.colorbar(label="attention weight")
-        plt.tight_layout()
-        plt.savefig(os.path.join(run_dir, f"attn_c2d_atom_sample{sample_idx}.png"), dpi=150)
-        plt.close()
-
-    # ── PLOT D: cell → drug attention per pathway, bond branch ──
-    c2d_bond = attn["bond_branch"]["c2d"].cpu().float()   # [B, H, P, N_b]
-    bond_m   = attn["bond_mask"].cpu().float()
-
-    for sample_idx in [0, 5, 10, 20, 50]:
-        n_real = int(bond_m[sample_idx].sum().item())
-        if n_real == 0:
-            continue
-        pathway_bond = c2d_bond[sample_idx, :, :, :n_real].mean(dim=0)   # [P, N_bonds]
-        plt.figure(figsize=(max(10, n_real * 0.2), 12))
-        plt.imshow(pathway_bond.numpy(), aspect="auto", cmap="magma")
-        plt.yticks(range(len(pathway_names)),
-                   [p.replace("HALLMARK_", "") for p in pathway_names], fontsize=7)
-        plt.xticks(range(n_real), [f"b{i}" for i in range(n_real)], rotation=90, fontsize=7)
-        plt.xlabel("bond index")
-        plt.ylabel("pathway")
-        plt.title(f"Cell → Bond attention per pathway — sample {sample_idx}\n"
-                  f"drug: {df.iloc[test_idx[sample_idx]]['Drug'][:80]}")
-        plt.colorbar(label="attention weight")
-        plt.tight_layout()
-        plt.savefig(os.path.join(run_dir, f"attn_c2d_bond_sample{sample_idx}.png"), dpi=150)
-        plt.close()
-
+    wandb.finish()  
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,18 @@
+{
+  "run_id": "final_3d_geognn_tuned_blind_cell_20261017_004049",
+  "split_type": "blind_cell",
+  "seed": 44,
+  "n_samples": 176380,
+  "n_train": 141186,
+  "n_val": 17808,
+  "n_test": 17386,
+  "n_unique_drugs": 207,
+  "n_train_groups": 766,
+  "n_test_groups": 96,
+  "group_overlap": 0,
+  "best_epoch": 30,
+  "best_val_rmse": 1.3990976810455322,
+  "best_val_pearson": 0.8741506281000077,
+  "test_rmse": 1.4846142530441284,
+  "test_pearson": 0.8649140779922826
+}

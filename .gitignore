@@ -1,33 +1,32 @@
-# experiment outputs
-results/**
-
-!results/**/
-
-!results/**/*.png
-!results/**/metrics.json
-!results/**/cfg.yaml
-
-cache/
-
-# model artifacts
-*.pt
-*.pth
-*.npz
-*.csv
-
-
-# python
+.venv/
 __pycache__/
 *.pyc
-
-# editor
-.vscode/
-
-# datasets
+wandb/
+literature/
 data/
 
-Βιβλιογραφια/
+# δεδομένα — rsync, όχι git
+*.npy
+!**/test_pred*.npy
+!**/test_true*.npy
+!**/test_targets.npy
+*.parquet
+*.pkl
+cache/
+depmap/
+cache_raw/*.csv
+!cache_raw/pubchem_smiles.json
 
-# wandb
-**/wandb/
-.venv/
+# plots — αναπαράγονται από history.csv
+*_curve.png
+pred_vs_true_*.png
+
+*.pt
+*.ckptresults/gdsc_merged.csv
+slurm/logs/
+
+# ξανά, με σωστή αγκύρωση — pattern με slash αγκυρώνεται στο root
+**/results/gdsc_merged.csv
+**/slurm/logs/
+**/cache_raw/*.csv
+!**/cache_raw/pubchem_smiles.json
