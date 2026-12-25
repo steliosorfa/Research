@@ -57,9 +57,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr, wilcoxon
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from analyse_folds import (_pcc, correlation_split, decompose_mse,  # noqa: E402
-                           spread_stats)
+from drp.metrics import (_pcc, correlation_split, decompose_mse,
+                         spread_stats)
 
 NULLS_NO_DRUG = ("global", "cell", "celldset", "ridge_genes")
 LAMBDAS = np.logspace(-5, 2, 15)   # alpha = λ · mean(s²) — κλίμακα-ανεξάρτητο
