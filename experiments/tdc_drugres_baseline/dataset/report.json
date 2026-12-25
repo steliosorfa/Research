@@ -1,7 +1,26 @@
 {
-  "built": "2026-12-10 13:06:59",
+  "built": "2026-12-23 12:29:44",
   "raw_rows": 575197,
   "batch_check": {
+    "within_dataset_dups": {
+      "n_keys": 24355,
+      "n_rows": 48710,
+      "mean_range": 1.301119409320468,
+      "median_range": 1.0219880000000003,
+      "p95_range": 3.4331152999999994,
+      "max_range": 9.490848,
+      "reliability": {
+        "n_pairs": 24355,
+        "replicate_pearson": 0.8336648032036902,
+        "mean_signed_diff": -0.20540936390884826,
+        "sd_of_difference": 1.6891961243045472,
+        "sigma_per_measurement": 1.1944420342497797,
+        "var_observed": 8.506719145741169,
+        "pcc_ceiling": 0.9130524646501372,
+        "r2_ceiling": 0.8336648032036902,
+        "rmse_floor": 1.1944420342497797
+      }
+    },
     "n_common_pairs": 89476,
     "pearson_gdsc1_vs_gdsc2": 0.8106228453403044,
     "mean_shift_g2_minus_g1": 0.9003955587755376,
@@ -12,6 +31,17 @@
     "sd_gdsc2": 2.8105708048249656
   },
   "n_drug_names": 542,
+  "desalting": {
+    "n_unique_in": 417,
+    "n_unique_out": 416,
+    "n_desalted": 10,
+    "n_restyled_total": 414,
+    "reasons": {
+      "single": 405,
+      "metal_untouched": 2,
+      "desalted": 10
+    }
+  },
   "n_drugs_without_smiles": 117,
   "drugs_without_smiles": [
     "123138",
@@ -134,26 +164,25 @@
   ],
   "n_cells": 727,
   "n_genes": 19218,
+  "stereochemistry": {
+    "n_smiles": 425,
+    "n_with_at_sign": 138,
+    "n_with_bond_stereo": 70,
+    "n_with_stereocenters": 171,
+    "n_fully_unassigned": 33
+  },
   "duplicate_smiles_groups": [
     [
-      "Torin 2",
-      "torin2"
+      "Venetoclax",
+      "Venotoclax"
     ],
     [
-      "PFI-3",
-      "PFI3"
-    ],
-    [
-      "AZD5363",
-      "Capivasertib"
+      "AZD8931",
+      "Sapitinib"
     ],
     [
       "AZD6094",
       "Savolitinib"
-    ],
-    [
-      "Venetoclax",
-      "Venotoclax"
     ],
     [
       "Bleomycin",
@@ -161,14 +190,51 @@
       "Bleomycin (50 uM)"
     ],
     [
-      "Doxorubicin",
-      "Epirubicin"
+      "Afuresertib",
+      "GSK2110183B"
     ],
     [
-      "AZD8931",
-      "Sapitinib"
+      "AZD5363",
+      "Capivasertib"
+    ],
+    [
+      "Torin 2",
+      "torin2"
+    ],
+    [
+      "PFI-3",
+      "PFI3"
     ]
   ],
+  "target_reliability_final": {
+    "n_pairs": 18267,
+    "replicate_pearson": 0.8354180229886269,
+    "mean_signed_diff": -0.21133813620189412,
+    "sd_of_difference": 1.6827470631816879,
+    "sigma_per_measurement": 1.1898818593975193,
+    "var_observed": 8.530281197577054,
+    "pcc_ceiling": 0.9140120475073766,
+    "r2_ceiling": 0.8354180229886269,
+    "rmse_floor": 1.1898818593975193
+  },
+  "censoring": {
+    "n_pairs": 275636,
+    "n_censored": 178283,
+    "frac_censored": 0.6468059324616523,
+    "var_all": 7.455731003219285,
+    "var_uncensored": 5.621080183844539,
+    "mean_censored": 3.950937309799588,
+    "mean_uncensored": 0.10970275544667345,
+    "drugs_over_80pct_censored": 182,
+    "n_drugs": 425,
+    "fit_rmse_median": 0.07448249999999995,
+    "fit_rmse_p95": 0.17803275,
+    "frac_fit_rmse_over_0_3": 0.0
+  },
+  "filters_applied": {
+    "drop_censored": false,
+    "max_fit_rmse": null
+  },
   "n_pairs": 275636,
   "n_drugs": 425,
   "n_unique_smiles": 416,
@@ -177,5 +243,5 @@
   "pairs_from_GDSC2": 149472,
   "ln_ic50_min": -9.838965,
   "ln_ic50_max": 13.847363,
-  "ln_ic50_mean": 2.607485860809183
+  "ln_ic50_mean": 2.5942360531788298
 }
