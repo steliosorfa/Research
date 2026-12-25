@@ -1,0 +1,18 @@
+{
+  "fold": 3,
+  "seed": 42,
+  "group_col": "canon",
+  "n_train": 220359,
+  "n_val": 27856,
+  "n_test": 27421,
+  "n_train_groups": 334,
+  "n_val_groups": 43,
+  "n_test_groups": 39,
+  "best_epoch": 18,
+  "n_epochs": 38,
+  "test_rmse": 2.594168765861756,
+  "test_mae": 1.9700305889810248,
+  "test_pcc": 0.5470791331559254,
+  "test_spm": 0.46695137318235924,
+  "test_r2": 0.11187110539131284
+}
