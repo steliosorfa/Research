@@ -16,139 +16,27 @@ make_folds.py — Η ανάθεση group -> fold, μία φορά, για ΟΛ�
 
 Το αρχείο ΜΠΑΙΝΕΙ ΣΤΟ GIT: είναι η ταυτότητα του πρωτοκόλλου.
 
-    python make_folds.py --data ../dataset --folds 10 --seeds 44
-    python make_folds.py --data ../dataset --folds 10 --seeds 44 --check
+    python pipeline/make_folds.py --data dataset --folds 10 --seeds 44
+    python pipeline/make_folds.py --data dataset --folds 10 --seeds 44 --check
     python make_folds.py --selftest
 
 Για χρήση από άλλα scripts:
-    from make_folds import load_assignment, fold_of_row, split_masks
+    from drp.folds import load_assignment, fold_of_row, split_masks
 """
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 
-GROUP_COL = {"blind_drug": "canon", "blind_cell": "cell_row"}
-
-
-def log(m: str) -> None:
-    print(m, flush=True)
-
-
-# ────────────────────────────────────────────────────────────────────
-# Δεδομένα
-# ────────────────────────────────────────────────────────────────────
-def load_pairs(data_dir: str) -> pd.DataFrame:
-    """Ίδιο φιλτράρισμα με το load_dataset του 3d_kfold_v2.py."""
-    pairs = pd.read_parquet(os.path.join(data_dir, "pairs.parquet"))
-    cells = pd.read_csv(os.path.join(data_dir, "cells.csv"))
-    pos = {c: i for i, c in enumerate(cells["cosmic_id"].astype(np.int64))}
-    pairs = pairs[pairs["cosmic_id"].astype(np.int64).isin(pos)].copy()
-    pairs["cell_row"] = (pairs["cosmic_id"].astype(np.int64).map(pos)
-                         .astype(np.int64))
-    return pairs.reset_index(drop=True)
-
-
-def add_canon(pairs: pd.DataFrame) -> pd.DataFrame:
-    """
-    Canonical SMILES ανά γραμμή — ΤΟ ΙΔΙΟ με το 3d_kfold_v2.canonical().
-
-    Από τις 23/12 το build_dataset.py γράφει ήδη RDKit-canonical SMILES, οπότε
-    αυτό είναι ταυτοτικό· μένει για να παραμένει σωστό και σε παλιότερα
-    pairs.parquet.
-    """
-    from rdkit import Chem, RDLogger
-    RDLogger.DisableLog("rdApp.*")
-    uniq = {}
-    for s in pairs["smiles"].unique():
-        m = Chem.MolFromSmiles(s)
-        uniq[s] = Chem.MolToSmiles(m) if m is not None else s
-    pairs["canon"] = pairs["smiles"].map(uniq)
-    return pairs
-
-
-# ────────────────────────────────────────────────────────────────────
-# Η ανάθεση
-# ────────────────────────────────────────────────────────────────────
-def assign_groups(groups: np.ndarray, seed: int, k: int) -> Dict[Any, int]:
-    """
-    Greedy εξισορρόπηση μεγέθους, με σειρά επεξεργασίας που ορίζει ο seed.
-
-    ΠΡΕΠΕΙ να παραμείνει bit-ταυτόσημο με το make_folds του 3d_kfold_v2.py —
-    το `test_make_folds.py` το ελέγχει. Ανακάτεμα ΜΟΝΟ: ταξινόμηση κατά
-    μέγεθος θα έκανε την ανάθεση σχεδόν ανεξάρτητη από τον seed.
-    """
-    uniq, counts = np.unique(groups, return_counts=True)
-    if len(uniq) < k:
-        raise ValueError(f"{len(uniq)} groups < {k} folds")
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(len(uniq))
-    uniq, counts = uniq[order], counts[order]
-    load = np.zeros(k, dtype=np.int64)
-    assign: Dict[Any, int] = {}
-    for g, c in zip(uniq, counts):
-        f = int(np.argmin(load))
-        assign[g] = f
-        load[f] += c
-    return assign
-
-
-def file_path(data_dir: str, split: str, seed: int, k: int) -> str:
-    return os.path.join(data_dir, f"folds_{split}_s{seed}_k{k}.json")
-
-
-def write_assignment(path: str, assign: Dict[Any, int], split: str,
-                     seed: int, k: int) -> None:
-    json.dump({"group_col": GROUP_COL[split], "split_type": split,
-               "n_folds": k, "seed": int(seed), "n_groups": len(assign),
-               "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-               "assign": {str(g): int(f) for g, f in assign.items()}},
-              open(path, "w", encoding="utf-8"), indent=1)
-
-
-def load_assignment(path: str, k: Optional[int] = None,
-                    seed: Optional[int] = None) -> Dict[str, int]:
-    """Διαβάζει το αρχείο και ελέγχει ότι ταιριάζει με ό,τι ζητήθηκε."""
-    saved = json.load(open(path, encoding="utf-8"))
-    if k is not None and int(saved.get("n_folds", -1)) != int(k):
-        raise ValueError(f"{path}: n_folds={saved.get('n_folds')} αλλά "
-                         f"ζητήθηκαν {k}")
-    if seed is not None and int(saved.get("seed", -1)) != int(seed):
-        raise ValueError(f"{path}: seed={saved.get('seed')} αλλά ζητήθηκε "
-                         f"{seed}")
-    return {str(g): int(f) for g, f in saved["assign"].items()}
-
-
-def fold_of_row(assign: Dict[str, int], groups: np.ndarray) -> np.ndarray:
-    """
-    fold κάθε γραμμής. ΣΚΑΕΙ αν λείπει group — αυτό είναι το σημείο που
-    προστατεύει τη σύγκριση: ένα μοντέλο που κρατά διαφορετικό σύνολο δομών
-    πρέπει να σταματήσει, όχι να ξαναμοιράσει σιωπηλά.
-    """
-    missing = sorted({str(g) for g in np.unique(groups)} - set(assign))
-    if missing:
-        raise ValueError(
-            f"{len(missing)} groups δεν υπάρχουν στην ανάθεση "
-            f"(π.χ. {missing[:3]}). Το μοντέλο δεν τρέχει στο ίδιο σύνολο με "
-            f"τη βάση αναφοράς, άρα η σύγκριση ΔΕΝ θα ήταν paired. Αν το "
-            f"dataset άλλαξε, ξαναγράψε την ανάθεση και ξανάτρεξε ΟΛΑ τα "
-            f"μοντέλα.")
-    return np.array([assign[str(g)] for g in groups], dtype=np.int64)
-
-
-def split_masks(fold: np.ndarray, i: int, k: int, v: int = 1):
-    """test = fold i · val = τα επόμενα v folds · train = υπόλοιπα."""
-    if k < v + 2:
-        raise ValueError(f"folds={k} < val_folds+2={v + 2}")
-    is_test = fold == i
-    is_val = np.isin(fold, [(i + j) % k for j in range(1, v + 1)])
-    return ~is_test & ~is_val, is_val, is_test
+# Οι συναρτήσεις ζουν στο drp.folds — ΜΙΑ υλοποίηση, κοινή με κάθε μοντέλο.
+# Αυτό το αρχείο είναι πλέον ΜΟΝΟ το CLI που γράφει/ελέγχει το αρχείο.
+from drp.folds import (GROUP_COL, add_canon, assign_groups, file_path,
+                       fold_of_row, load_assignment, load_pairs, log,
+                       split_masks, write_assignment)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -228,42 +116,10 @@ def _selftest() -> None:
         pass
     log("  φύλακας folds >= val_folds+2 — OK")
 
-    # ταυτότητα με το 3d_kfold_v2.make_folds
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "3d_kfold_v2.py")
-    if os.path.exists(src):
-        import ast
-        tree = ast.parse(open(src, encoding="utf-8").read())
-        picked = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                  and n.name == "make_folds"]
-        if picked:
-            ns: Dict[str, Any] = {"np": np, "pd": pd, "os": os, "json": json,
-                                  "time": time, "Any": Any, "Dict": Dict,
-                                  "Optional": Optional, "Config": object,
-                                  "log": lambda m: None}
-            mod = ast.fix_missing_locations(ast.Module(
-                body=[ast.ImportFrom(module="__future__",
-                                     names=[ast.alias(name="annotations",
-                                                      asname=None)], level=0)]
-                     + picked, type_ignores=[]))
-            exec(compile(mod, "<x>", "exec"), ns)
-
-            class _Cfg:
-                split_type = "blind_drug"; n_folds = 10; val_folds = 1
-                use_folds_file = False; data_dir = "."
-            pairs = pd.DataFrame({"canon": groups,
-                                  "cell_row": np.arange(len(groups))})
-            theirs = ns["make_folds"](pairs, _Cfg(), 44, assign_path=None)
-            for i in range(10):
-                mine = set(groups[fold == i])
-                th = set(pairs["canon"].to_numpy()[theirs[i][2]])
-                assert mine == th, f"fold {i} διαφέρει από το 3d_kfold_v2"
-            log("  ΤΑΥΤΟΣΗΜΟ με το make_folds του 3d_kfold_v2.py — OK")
-        else:
-            log("  (δεν βρέθηκε make_folds στο 3d_kfold_v2.py)")
-    else:
-        log("  (το 3d_kfold_v2.py δεν είναι δίπλα — ο έλεγχος ταυτότητας "
-            "παραλείφθηκε)")
+    # Ο παλιός έλεγχος ταυτότητας με το make_folds του 3d_kfold_v2.py
+    # (μέσω ast) ΑΦΑΙΡΕΘΗΚΕ: από το refactor υπάρχει μία μόνο υλοποίηση,
+    # στο drp.folds, που την εισάγουν και το CLI και το μοντέλο. Δεν
+    # υπάρχουν πια δύο αντίγραφα για να αποκλίνουν.
 
     log("\nΟΛΑ ΤΑ SELFTEST ΠΕΡΑΣΑΝ")
 

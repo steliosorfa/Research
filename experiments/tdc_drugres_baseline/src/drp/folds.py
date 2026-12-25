@@ -118,7 +118,8 @@ def write_assignment(path: str, assign: Dict[Any, int], split: str,
 
 
 def load_assignment(path: str, k: Optional[int] = None,
-                    seed: Optional[int] = None) -> Dict[str, int]:
+                    seed: Optional[int] = None,
+                    group_col: Optional[str] = None) -> Dict[str, int]:
     """Διαβάζει το αρχείο και ελέγχει ότι ταιριάζει με ό,τι ζητήθηκε."""
     saved = json.load(open(path, encoding="utf-8"))
     if k is not None and int(saved.get("n_folds", -1)) != int(k):
@@ -127,7 +128,23 @@ def load_assignment(path: str, k: Optional[int] = None,
     if seed is not None and int(saved.get("seed", -1)) != int(seed):
         raise ValueError(f"{path}: seed={saved.get('seed')} αλλά ζητήθηκε "
                          f"{seed}")
+    if group_col is not None and saved.get("group_col") != group_col:
+        raise ValueError(f"{path}: group_col={saved.get('group_col')} αλλά "
+                         f"το τρέχον split θέλει '{group_col}'")
     return {str(g): int(f) for g, f in saved["assign"].items()}
+
+
+def extra_groups(assign: Dict[str, int], groups: np.ndarray) -> list:
+    """
+    Groups που υπάρχουν στο αρχείο αλλά ΟΧΙ σε αυτό το run.
+
+    Δεν είναι σφάλμα — συμβαίνει όταν ένα μοντέλο πετάει δομές (π.χ. το 3D
+    τις 3 χωρίς παραμέτρους MMFF). Το test fold τους όμως βγαίνει μικρότερο,
+    άρα οι μετρικές δεν είναι αυστηρά συγκρίσιμες και ο καλών ΠΡΕΠΕΙ να το
+    αναφέρει. Το αντίστροφο (group που λείπει από το αρχείο) σκάει στο
+    fold_of_row.
+    """
+    return sorted(set(assign) - {str(g) for g in np.unique(groups)})
 
 
 def fold_of_row(assign: Dict[str, int], groups: np.ndarray) -> np.ndarray:

@@ -11,7 +11,7 @@
   * η έκφραση κρατιέται ως (n_cells, top_k) και δεικτοδοτείται ανά δείγμα,
     αντί να υλοποιείται πίνακας (n_pairs, top_k)
 
-    python 3d_kfold_v2.py --data ../dataset --folds 10 --seeds 44 42 7
+    python models/geognn3d.py --data dataset --folds 10 --seeds 44 42 7
 """
 from __future__ import annotations
 
@@ -52,17 +52,17 @@ try:
 except ImportError:
     _WANDB = False
 
-# Η διάσπαση εντός/μεταξύ φαρμάκων ζει στο analyse_folds.py (καθαρές
-# συναρτήσεις, μόνο numpy/pandas). Την ΕΙΣΑΓΟΥΜΕ αντί να τη γράψουμε ξανά,
-# ώστε το val και το test να μετριούνται με τον ΙΔΙΟ ακριβώς κώδικα.
-import sys as _sys
-_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from analyse_folds import correlation_split as _corr_split
-    _HAVE_SPLIT = True
-except Exception as _e:                              # pragma: no cover
-    _HAVE_SPLIT = False
-    _SPLIT_ERR = _e
+# Η διάσπαση εντός/μεταξύ φαρμάκων και η ανάθεση folds ζουν στο package drp
+# (καθαρές συναρτήσεις, μόνο numpy/pandas). Τις ΕΙΣΑΓΟΥΜΕ αντί να τις
+# γράψουμε ξανά, ώστε val, test, δάπεδα και κάθε άλλο μοντέλο να μετριούνται
+# και να μοιράζονται με τον ΙΔΙΟ ακριβώς κώδικα.
+from drp.metrics import correlation_split as _corr_split
+from drp.folds import (GROUP_COL, assign_groups, canonical, extra_groups,
+                       file_path as _folds_file_path, fold_of_row,
+                       load_assignment, split_masks)
+
+_HAVE_SPLIT = True
+_SPLIT_ERR = None
 
 
 def log(m: str) -> None:
@@ -121,11 +121,6 @@ def seed_everything(seed: int) -> None:
 # ════════════════════════════════════════════════════════════════
 # Φόρτωση δεδομένων
 # ════════════════════════════════════════════════════════════════
-def canonical(smi: str) -> str:
-    m = Chem.MolFromSmiles(smi)
-    return Chem.MolToSmiles(m) if m is not None else smi
-
-
 def load_dataset(data_dir: str):
     """pairs + expression -> (pairs_df, X_cells, genes, row2cell)."""
     p_parquet = os.path.join(data_dir, "pairs.parquet")
@@ -295,8 +290,7 @@ def folds_file_path(cfg: Config, seed: int) -> Optional[str]:
     """
     if not cfg.use_folds_file:
         return None
-    return os.path.join(cfg.data_dir,
-                        f"folds_{cfg.split_type}_s{seed}_k{cfg.n_folds}.json")
+    return _folds_file_path(cfg.data_dir, cfg.split_type, seed, cfg.n_folds)
 
 
 def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int,
@@ -315,9 +309,9 @@ def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int,
     val, όχι ο αριθμός των ζευγών, και με ~41 φάρμακα η καμπύλη val είναι
     θορυβώδης. Χρειάζεται k >= v + 2, αλλιώς δεν μένει train set.
     """
-    col = "canon" if cfg.split_type == "blind_drug" else "cell_row"
+    col = GROUP_COL[cfg.split_type]
     groups = pairs[col].to_numpy()
-    uniq, counts = np.unique(groups, return_counts=True)
+    uniq = np.unique(groups)
 
     k = cfg.n_folds
     v = int(cfg.val_folds)
@@ -336,86 +330,47 @@ def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int,
     # μοντέλο κρατήσει διαφορετικό σύνολο δομών (π.χ. χωρίς το φιλτράρισμα
     # των μορίων που αποτυγχάνουν στο conformer), το greedy ξαναμοιράζει
     # και οι συγκρίσεις ΠΑΥΟΥΝ να είναι paired — σιωπηλά. Γι' αυτό η
-    # ανάθεση γράφεται μία φορά σε αρχείο και μετά διαβάζεται. Αν λείπει
-    # έστω ένα group, σκάμε αντί να ξαναμοιράσουμε.
-    assign: Dict[Any, int] = {}
+    # ανάθεση γράφεται μία φορά από το pipeline/make_folds.py και εδώ μόνο
+    # διαβάζεται. Το fold_of_row σκάει αν λείπει έστω ένα group.
     loaded_from = None
 
     if assign_path and os.path.exists(assign_path):
-        saved = json.load(open(assign_path, encoding="utf-8"))
-        if saved.get("group_col") != col:
-            raise ValueError(f"{assign_path}: group_col={saved.get('group_col')} "
-                             f"αλλά το τρέχον split θέλει '{col}'")
-        if int(saved.get("n_folds", -1)) != k:
-            raise ValueError(f"{assign_path}: n_folds={saved.get('n_folds')} "
-                             f"αλλά ζητήθηκαν {k}")
-        if int(saved.get("seed", -1)) != int(seed):
-            raise ValueError(f"{assign_path}: seed={saved.get('seed')} "
-                             f"αλλά ζητήθηκε {seed}")
-
-        sav = saved["assign"]
-        missing = sorted({str(g) for g in uniq} - set(sav))
-        if missing:
-            raise ValueError(
-                f"{len(missing)} groups δεν υπάρχουν στο "
-                f"{os.path.basename(assign_path)} — αυτό το run δεν τρέχει "
-                f"στο ίδιο σύνολο {col} με τη βάση αναφοράς, άρα η σύγκριση "
-                f"ΔΕΝ θα ήταν paired.\nΠαραδείγματα: {missing[:3]}\n"
-                f"Αν το dataset όντως άλλαξε, σβήσε το αρχείο για να "
-                f"ξαναφτιαχτεί η ανάθεση — και ξανάτρεξε ΟΛΑ τα μοντέλα.")
-
-        extra = sorted(set(sav) - {str(g) for g in uniq})
-        if extra:
-            log(f"ΠΡΟΣΟΧΗ: {len(extra)} groups του αρχείου λείπουν από αυτό το "
-                f"run (π.χ. {extra[:3]}) — το test fold τους θα είναι μικρότερο. "
+        assign = load_assignment(assign_path, k=k, seed=seed, group_col=col)
+        fold = fold_of_row(assign, groups)
+        gone = extra_groups(assign, groups)
+        if gone:
+            log(f"ΠΡΟΣΟΧΗ: {len(gone)} groups του αρχείου λείπουν από αυτό το "
+                f"run (π.χ. {gone[:3]}) — το test fold τους θα είναι μικρότερο. "
                 f"Οι μετρικές δεν είναι αυστηρά συγκρίσιμες.")
-
-        assign = {g: int(sav[str(g)]) for g in uniq}
         loaded_from = assign_path
 
     elif assign_path:
-        # Αυτό το script ΔΕΝ γράφει πια ανάθεση. Η ανάθεση είναι αντικείμενο
-        # του dataset, όχι του μοντέλου, και πρέπει να υπάρχει ΜΙΑ πηγή: το
-        # `make_folds.py`. Αν γραφόταν κι από εδώ, το αρχείο θα κουβαλούσε
-        # μόνο τις δομές ΑΥΤΟΥ του μοντέλου (413 με 3D γράφο αντί για 416),
-        # και κάθε άλλο μοντέλο θα έσκαγε με «λείπουν groups».
+        # Αυτό το script ΔΕΝ γράφει ανάθεση. Η ανάθεση είναι αντικείμενο του
+        # dataset, όχι του μοντέλου, και πρέπει να υπάρχει ΜΙΑ πηγή. Αν
+        # γραφόταν κι από εδώ, το αρχείο θα κουβαλούσε μόνο τις δομές ΑΥΤΟΥ
+        # του μοντέλου (413 με 3D γράφο αντί για 416), και κάθε άλλο μοντέλο
+        # θα έσκαγε με «λείπουν groups».
         raise SystemExit(
             f"Δεν υπάρχει {assign_path}.\n"
             f"Γράψε πρώτα την ανάθεση folds, από ΟΛΕΣ τις δομές του dataset:\n"
-            f"    python make_folds.py --data {cfg.data_dir} "
+            f"    python pipeline/make_folds.py --data {cfg.data_dir} "
             f"--split {cfg.split_type} --folds {k} --seeds {seed}\n"
             f"και βάλε το αρχείο στο git. Για απομονωμένη δοκιμή χωρίς "
             f"παγωμένα folds: --no-folds-file.")
 
     else:
         # Μόνο με --no-folds-file: τοπική ανάθεση, ΔΕΝ γράφεται πουθενά.
-        # Ταυτόσημη με το assign_groups του make_folds.py (το ελέγχει το
-        # selftest εκεί). Ανακάτεμα ΜΟΝΟ: ταξινόμηση κατά μέγεθος θα έκανε
-        # την ανάθεση σχεδόν ανεξάρτητη από τον seed.
-        rng = np.random.default_rng(seed)
-        order = rng.permutation(len(uniq))
-        uniq_s, counts_s = uniq[order], counts[order]
-
-        load = np.zeros(k, dtype=np.int64)
-        for g, c in zip(uniq_s, counts_s):
-            f = int(np.argmin(load))
-            assign[g] = f
-            load[f] += c
+        assign = {str(g): f for g, f in assign_groups(groups, seed, k).items()}
+        fold = fold_of_row(assign, groups)
         log("ΠΡΟΣΟΧΗ: --no-folds-file — τοπική ανάθεση folds, ΜΗ "
             "συγκρίσιμη με άλλα μοντέλα.")
 
-    fold_of_row = np.array([assign[g] for g in groups])
     idx = np.arange(len(pairs))
 
     folds = []
     for i in range(k):
-        val_parts = [(i + j) % k for j in range(1, v + 1)]
-        is_test = fold_of_row == i
-        is_val = np.isin(fold_of_row, val_parts)
-
-        test_idx = idx[is_test]
-        val_idx = idx[is_val]
-        train_idx = idx[~is_test & ~is_val]
+        m_tr, m_va, m_te = split_masks(fold, i, k, v)
+        train_idx, val_idx, test_idx = idx[m_tr], idx[m_va], idx[m_te]
 
         g_tr, g_va, g_te = (set(groups[train_idx]), set(groups[val_idx]),
                             set(groups[test_idx]))
@@ -640,7 +595,7 @@ def run_fold(fold_i, seed, tr, va, te, info, pairs, graphs,
     val_drug = pairs["canon"].to_numpy()[np.asarray(va)]
     do_split = cfg.log_val_decomp and _HAVE_SPLIT
     if cfg.log_val_decomp and not _HAVE_SPLIT:
-        log(f"   ΠΡΟΣΟΧΗ: δεν φορτώθηκε το analyse_folds ({_SPLIT_ERR}) — "
+        log(f"   ΠΡΟΣΟΧΗ: δεν φορτώθηκε το drp.metrics ({_SPLIT_ERR}) — "
             f"χωρίς διάσπαση val")
     ckpt_w = os.path.join(fdir, cfg.best_within_ckpt)
     best_w, best_w_ep = -float("inf"), -1
