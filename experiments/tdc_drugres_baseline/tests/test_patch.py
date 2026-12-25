@@ -1,7 +1,16 @@
 """
-Έλεγχος των αλλαγών στο 3d_kfold_v2.py χωρίς torch/rdkit: οι συναρτήσεις
-εξάγονται από το ΠΡΑΓΜΑΤΙΚΟ αρχείο με ast και εκτελούνται με stubs, ώστε να
-ελέγχεται ο κώδικας που θα τρέξει, όχι ένα αντίγραφό του.
+Έλεγχος των αλλαγών στο models/geognn3d.py ΧΩΡΙΣ torch/rdkit.
+
+Οι τρεις συναρτήσεις εξάγονται από το ΠΡΑΓΜΑΤΙΚΟ αρχείο με ast και
+εκτελούνται με stubs, ώστε να ελέγχεται ο κώδικας που θα τρέξει, όχι ένα
+αντίγραφό του. Το ast χρειάζεται επειδή το geognn3d.py εισάγει torch και
+torch_geometric στο module level.
+
+Από το refactor, οι πρωτογενείς συναρτήσεις της ανάθεσης (assign_groups,
+fold_of_row, split_masks, ...) ζουν στο drp.folds, που είναι καθαρό από
+torch — τις εισάγουμε κανονικά και τις περνάμε στο namespace της exec.
+
+    python tests/test_patch.py
 """
 import ast
 import json
@@ -17,7 +26,12 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-SRC = "3d_kfold_v2.py"
+from drp.folds import (GROUP_COL, assign_groups, extra_groups,
+                       file_path as _folds_file_path, fold_of_row,
+                       load_assignment, split_masks)
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                   "..", "models", "geognn3d.py")
 WANTED = {"make_folds", "early_stop_report", "folds_file_path"}
 
 tree = ast.parse(open(SRC, encoding="utf-8").read(), SRC)
@@ -41,6 +55,11 @@ ns: Dict[str, Any] = {
     "Dict": Dict, "Any": Any, "Tuple": Tuple, "Optional": Optional,
     "Config": Cfg,                      # μόνο για τα annotations
     "log": lambda m: print("   [log]", m),
+    # οι πρωτογενείς συναρτήσεις, από τη μία πηγή
+    "GROUP_COL": GROUP_COL, "assign_groups": assign_groups,
+    "extra_groups": extra_groups, "_folds_file_path": _folds_file_path,
+    "fold_of_row": fold_of_row, "load_assignment": load_assignment,
+    "split_masks": split_masks,
 }
 # Το `from __future__ import annotations` μπαίνει μπροστά ώστε οι
 # υπογραφές να μην αποτιμώνται: αλλιώς κάθε νέο annotation στο πηγαίο
