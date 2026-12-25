@@ -52,6 +52,18 @@ try:
 except ImportError:
     _WANDB = False
 
+# Η διάσπαση εντός/μεταξύ φαρμάκων ζει στο analyse_folds.py (καθαρές
+# συναρτήσεις, μόνο numpy/pandas). Την ΕΙΣΑΓΟΥΜΕ αντί να τη γράψουμε ξανά,
+# ώστε το val και το test να μετριούνται με τον ΙΔΙΟ ακριβώς κώδικα.
+import sys as _sys
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from analyse_folds import correlation_split as _corr_split
+    _HAVE_SPLIT = True
+except Exception as _e:                              # pragma: no cover
+    _HAVE_SPLIT = False
+    _SPLIT_ERR = _e
+
 
 def log(m: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
@@ -64,8 +76,11 @@ class Config:
 
     split_type: str = "blind_drug"      # "blind_drug" | "blind_cell"
     n_folds: int = 10
+    val_folds: int = 1                  # πόσα fold πάνε στο val (1 = ως τώρα)
     seeds: Tuple[int, ...] = (44, 42, 7)
     folds_to_run: Tuple[int, ...] = ()
+    use_folds_file: bool = True         # πάγωσε την ανάθεση group->fold
+    log_val_decomp: bool = True         # διάσπαση εντός/μεταξύ στο val, ανά epoch
 
     top_k_genes: int = 1000
     use_dataset_flag: bool = True
@@ -79,7 +94,7 @@ class Config:
     lr: float = 1e-4
     weight_decay: float = 1e-4
     epochs: int = 80
-    patience: int = 20
+    patience: int = 20                  # <= 0 -> χωρίς early stopping
     min_delta: float = 1e-5
     num_workers: int = 4
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
@@ -93,6 +108,7 @@ class Config:
     graph_cache_file: str = "geognn3d_by_smiles.pt"
     results_dir: str = "../results/kfold_v2"
     best_ckpt: str = "best_model.pt"
+    best_within_ckpt: str = "best_within.pt"
 
 
 def seed_everything(seed: int) -> None:
@@ -164,14 +180,15 @@ def smiles_to_graph_3d(smiles: str):
         pos = np.array([list(conf.GetAtomPosition(i))
                         for i in range(m.GetNumAtoms())], dtype=np.float32)
     except Exception:
-        try:
-            AllChem.Compute2DCoords(mol)
-            conf = mol.GetConformer()
-            m = mol
-            pos = np.array([list(conf.GetAtomPosition(i))
-                            for i in range(mol.GetNumAtoms())], dtype=np.float32)
-        except Exception:
-            return None, None
+        # ΠΡΙΝ: fallback σε Compute2DCoords, δηλαδή z = 0 για όλα τα άτομα —
+        # ένα ΕΠΙΠΕΔΟ μόριο παραδιδόταν στο μοντέλο σαν κανονικό conformer,
+        # σιωπηλά. Μετρήθηκε 22/12: 11 από τις 416 δομές (2,6%) έπεφταν εδώ —
+        # 1 αποτυχία embedding (Bleomycin, 96 άτομα) και 10 χωρίς παραμέτρους
+        # MMFF (Bortezomib λόγω βορίου, Cisplatin, Oxaliplatin και άλλα
+        # σύμπλοκα/άλατα). Για εργασία με θέμα τη 3D γεωμετρία, επίπεδες
+        # συντεταγμένες είναι χειρότερες από καθόλου: τώρα επιστρέφουμε None
+        # και το μόριο πέφτει στο φίλτρο «bad» του main, καταγεγραμμένο.
+        return None, None
 
     feats = [[float(a.GetAtomicNum()), float(a.GetDegree()),
               float(a.GetFormalCharge()), float(a.GetNumRadicalElectrons()),
@@ -270,51 +287,144 @@ def all_metrics(pred: np.ndarray, true: np.ndarray) -> Dict[str, float]:
 # ════════════════════════════════════════════════════════════════
 # Grouped k-fold με ανακατεμένη ανάθεση ανά seed
 # ════════════════════════════════════════════════════════════════
-def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int):
+def folds_file_path(cfg: Config, seed: int) -> Optional[str]:
+    """
+    Πού ζει η ανάθεση group -> fold. Μπαίνει δίπλα στο dataset, γιατί
+    ανήκει στο dataset και όχι σε κάποιο run: κάθε μοντέλο που συγκρίνεται
+    πρέπει να διαβάσει ΤΟ ΙΔΙΟ αρχείο.
+    """
+    if not cfg.use_folds_file:
+        return None
+    return os.path.join(cfg.data_dir,
+                        f"folds_{cfg.split_type}_s{seed}_k{cfg.n_folds}.json")
+
+
+def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int,
+               assign_path: Optional[str] = None):
     """
     Το GroupKFold είναι ντετερμινιστικό. Για να σημαίνει κάτι ο seed,
     ανακατεύουμε ΕΜΕΙΣ ποια group πάει σε ποιο fold, διατηρώντας ισορροπία
     μεγεθών: τα group ταξινομούνται κατά μέγεθος και μοιράζονται greedy
     στο μικρότερο fold, αφού πρώτα ανακατευτούν τα ισοπαλία.
 
-    fold i: test = κομμάτι i, val = κομμάτι (i+1) mod k, train = τα υπόλοιπα.
-    Κάθε group εμφανίζεται ακριβώς μία φορά στο test.
+    fold i: test = κομμάτι i, val = τα v επόμενα κομμάτια (i+1 .. i+v) mod k,
+    train = τα υπόλοιπα. Κάθε group εμφανίζεται ακριβώς μία φορά στο test.
+
+    Με v = cfg.val_folds > 1 το validation set μεγαλώνει, κάτι που έχει σημασία
+    σε blind_drug: το ενεργό μέγεθος δείγματος είναι ο αριθμός των ΦΑΡΜΑΚΩΝ στο
+    val, όχι ο αριθμός των ζευγών, και με ~41 φάρμακα η καμπύλη val είναι
+    θορυβώδης. Χρειάζεται k >= v + 2, αλλιώς δεν μένει train set.
     """
     col = "canon" if cfg.split_type == "blind_drug" else "cell_row"
     groups = pairs[col].to_numpy()
     uniq, counts = np.unique(groups, return_counts=True)
 
-    # Ανακάτεμα ΜΟΝΟ: η σειρά επεξεργασίας είναι τυχαία και το greedy
-    # εξισορροπεί τα μεγέθη. Ταξινόμηση κατά μέγεθος θα έκανε την ανάθεση
-    # σχεδόν ανεξάρτητη από τον seed.
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(len(uniq))
-    uniq, counts = uniq[order], counts[order]
-
     k = cfg.n_folds
+    v = int(cfg.val_folds)
+    if v < 1:
+        raise ValueError(f"val_folds={v}: χρειάζεται τουλάχιστον 1")
+    if k < v + 2:
+        raise ValueError(
+            f"n_folds={k} με val_folds={v}: το σχήμα test=1 fold / val={v} folds "
+            f"/ train=υπόλοιπα χρειάζεται τουλάχιστον {v + 2} folds, αλλιώς δεν "
+            f"μένει train set.\nΓια γρήγορη δοκιμή: --folds 10 --only-folds 0")
     if len(uniq) < k:
         raise ValueError(f"{len(uniq)} groups < {k} folds")
 
-    load = np.zeros(k, dtype=np.int64)
+    # ── ΠΑΓΩΜΕΝΗ ΑΝΑΘΕΣΗ ──────────────────────────────────────────────
+    # Η ανάθεση group -> fold εξαρτάται από ΤΟ ΣΥΝΟΛΟ των groups: αν ένα
+    # μοντέλο κρατήσει διαφορετικό σύνολο δομών (π.χ. χωρίς το φιλτράρισμα
+    # των μορίων που αποτυγχάνουν στο conformer), το greedy ξαναμοιράζει
+    # και οι συγκρίσεις ΠΑΥΟΥΝ να είναι paired — σιωπηλά. Γι' αυτό η
+    # ανάθεση γράφεται μία φορά σε αρχείο και μετά διαβάζεται. Αν λείπει
+    # έστω ένα group, σκάμε αντί να ξαναμοιράσουμε.
     assign: Dict[Any, int] = {}
-    for g, c in zip(uniq, counts):
-        f = int(np.argmin(load))
-        assign[g] = f
-        load[f] += c
+    loaded_from = None
+
+    if assign_path and os.path.exists(assign_path):
+        saved = json.load(open(assign_path, encoding="utf-8"))
+        if saved.get("group_col") != col:
+            raise ValueError(f"{assign_path}: group_col={saved.get('group_col')} "
+                             f"αλλά το τρέχον split θέλει '{col}'")
+        if int(saved.get("n_folds", -1)) != k:
+            raise ValueError(f"{assign_path}: n_folds={saved.get('n_folds')} "
+                             f"αλλά ζητήθηκαν {k}")
+        if int(saved.get("seed", -1)) != int(seed):
+            raise ValueError(f"{assign_path}: seed={saved.get('seed')} "
+                             f"αλλά ζητήθηκε {seed}")
+
+        sav = saved["assign"]
+        missing = sorted({str(g) for g in uniq} - set(sav))
+        if missing:
+            raise ValueError(
+                f"{len(missing)} groups δεν υπάρχουν στο "
+                f"{os.path.basename(assign_path)} — αυτό το run δεν τρέχει "
+                f"στο ίδιο σύνολο {col} με τη βάση αναφοράς, άρα η σύγκριση "
+                f"ΔΕΝ θα ήταν paired.\nΠαραδείγματα: {missing[:3]}\n"
+                f"Αν το dataset όντως άλλαξε, σβήσε το αρχείο για να "
+                f"ξαναφτιαχτεί η ανάθεση — και ξανάτρεξε ΟΛΑ τα μοντέλα.")
+
+        extra = sorted(set(sav) - {str(g) for g in uniq})
+        if extra:
+            log(f"ΠΡΟΣΟΧΗ: {len(extra)} groups του αρχείου λείπουν από αυτό το "
+                f"run (π.χ. {extra[:3]}) — το test fold τους θα είναι μικρότερο. "
+                f"Οι μετρικές δεν είναι αυστηρά συγκρίσιμες.")
+
+        assign = {g: int(sav[str(g)]) for g in uniq}
+        loaded_from = assign_path
+
+    elif assign_path:
+        # Αυτό το script ΔΕΝ γράφει πια ανάθεση. Η ανάθεση είναι αντικείμενο
+        # του dataset, όχι του μοντέλου, και πρέπει να υπάρχει ΜΙΑ πηγή: το
+        # `make_folds.py`. Αν γραφόταν κι από εδώ, το αρχείο θα κουβαλούσε
+        # μόνο τις δομές ΑΥΤΟΥ του μοντέλου (413 με 3D γράφο αντί για 416),
+        # και κάθε άλλο μοντέλο θα έσκαγε με «λείπουν groups».
+        raise SystemExit(
+            f"Δεν υπάρχει {assign_path}.\n"
+            f"Γράψε πρώτα την ανάθεση folds, από ΟΛΕΣ τις δομές του dataset:\n"
+            f"    python make_folds.py --data {cfg.data_dir} "
+            f"--split {cfg.split_type} --folds {k} --seeds {seed}\n"
+            f"και βάλε το αρχείο στο git. Για απομονωμένη δοκιμή χωρίς "
+            f"παγωμένα folds: --no-folds-file.")
+
+    else:
+        # Μόνο με --no-folds-file: τοπική ανάθεση, ΔΕΝ γράφεται πουθενά.
+        # Ταυτόσημη με το assign_groups του make_folds.py (το ελέγχει το
+        # selftest εκεί). Ανακάτεμα ΜΟΝΟ: ταξινόμηση κατά μέγεθος θα έκανε
+        # την ανάθεση σχεδόν ανεξάρτητη από τον seed.
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(len(uniq))
+        uniq_s, counts_s = uniq[order], counts[order]
+
+        load = np.zeros(k, dtype=np.int64)
+        for g, c in zip(uniq_s, counts_s):
+            f = int(np.argmin(load))
+            assign[g] = f
+            load[f] += c
+        log("ΠΡΟΣΟΧΗ: --no-folds-file — τοπική ανάθεση folds, ΜΗ "
+            "συγκρίσιμη με άλλα μοντέλα.")
 
     fold_of_row = np.array([assign[g] for g in groups])
     idx = np.arange(len(pairs))
 
     folds = []
     for i in range(k):
-        test_idx = idx[fold_of_row == i]
-        val_idx = idx[fold_of_row == (i + 1) % k]
-        train_idx = idx[(fold_of_row != i) & (fold_of_row != (i + 1) % k)]
+        val_parts = [(i + j) % k for j in range(1, v + 1)]
+        is_test = fold_of_row == i
+        is_val = np.isin(fold_of_row, val_parts)
+
+        test_idx = idx[is_test]
+        val_idx = idx[is_val]
+        train_idx = idx[~is_test & ~is_val]
 
         g_tr, g_va, g_te = (set(groups[train_idx]), set(groups[val_idx]),
                             set(groups[test_idx]))
         assert not (g_tr & g_va) and not (g_tr & g_te) and not (g_va & g_te)
         assert len(train_idx) + len(val_idx) + len(test_idx) == len(pairs)
+        if not (len(train_idx) and len(val_idx) and len(test_idx)):
+            raise ValueError(
+                f"fold {i}: κενό σύνολο (train={len(train_idx)}, "
+                f"val={len(val_idx)}, test={len(test_idx)})")
 
         folds.append((train_idx, val_idx, test_idx, {
             "fold": i, "seed": seed, "group_col": col,
@@ -326,8 +436,10 @@ def make_folds(pairs: pd.DataFrame, cfg: Config, seed: int):
 
     seen = [g for _, _, te, _ in folds for g in set(groups[te])]
     assert len(seen) == len(set(seen)) == len(uniq)
-    log(f"[seed {seed}] {k} folds σε {len(uniq)} {col} — "
-        f"test ανά fold: {[f[3]['n_test_groups'] for f in folds]}")
+    log(f"[seed {seed}] {k} folds σε {len(uniq)} {col} (val={v} folds) — "
+        f"test ανά fold: {[f[3]['n_test_groups'] for f in folds]}"
+        + (f" | ανάθεση από {os.path.basename(loaded_from)}"
+           if loaded_from else " | ΝΕΑ ανάθεση"))
     return folds
 
 
@@ -516,14 +628,40 @@ def run_fold(fold_i, seed, tr, va, te, info, pairs, graphs,
     best, best_ep, pat, hist = float("inf"), -1, 0, []
     ckpt = os.path.join(fdir, cfg.best_ckpt)
 
+    # ── ΔΕΥΤΕΡΟ ΚΡΙΤΗΡΙΟ ΕΠΙΛΟΓΗΣ CHECKPOINT ──────────────────────────
+    # Το val RMSE είναι, σε blind_drug, κατά ~3/4 μέτρο του πόσο καλά
+    # μαντεύτηκε η ΔΡΑΣΤΙΚΟΤΗΤΑ άγνωστων φαρμάκων (frac_from_drug_offset
+    # ~0,77 στο test). Άρα το epoch που ελαχιστοποιεί το val RMSE δεν έχει
+    # κανένα λόγο να είναι και το epoch που μεγιστοποιεί την κατάταξη
+    # κυττάρων — που είναι ακριβώς η μετρική στην οποία κρίνονται τα
+    # cell-side ablations. Κρατάμε ΚΑΙ ΤΑ ΔΥΟ checkpoints και αναφέρουμε
+    # test μετρικές και στα δύο· έτσι το ερώτημα απαντιέται με μέτρηση
+    # αντί να αποφασιστεί εκ των προτέρων.
+    val_drug = pairs["canon"].to_numpy()[np.asarray(va)]
+    do_split = cfg.log_val_decomp and _HAVE_SPLIT
+    if cfg.log_val_decomp and not _HAVE_SPLIT:
+        log(f"   ΠΡΟΣΟΧΗ: δεν φορτώθηκε το analyse_folds ({_SPLIT_ERR}) — "
+            f"χωρίς διάσπαση val")
+    ckpt_w = os.path.join(fdir, cfg.best_within_ckpt)
+    best_w, best_w_ep = -float("inf"), -1
+
     for ep in range(1, cfg.epochs + 1):
         trl = train_epoch(model, tl, opt, loss_fn, device)
-        vl_loss, vm, _, _ = evaluate(model, vl, loss_fn, device)
+        vl_loss, vm, vpred, vtrue = evaluate(model, vl, loss_fn, device)
         sch.step(vl_loss)
+
+        vsplit: Dict[str, float] = {}
+        if do_split:
+            vsplit = _corr_split(vpred, vtrue, val_drug)
+
         print(f"   ep {ep:02d} | train {trl:.4f} | val {vl_loss:.4f} "
-              f"| RMSE {vm['rmse']:.4f} | PCC {vm['pcc']:.4f}", flush=True)
+              f"| RMSE {vm['rmse']:.4f} | PCC {vm['pcc']:.4f}"
+              + (f" | within {vsplit['pcc_within_drug_mean']:.4f}"
+                 f" | across {vsplit['pcc_across_drugs']:.4f}"
+                 if vsplit else ""), flush=True)
         hist.append({"epoch": ep, "train_loss": trl, "val_loss": vl_loss,
                      **{f"val_{k}": v for k, v in vm.items()},
+                     **{f"val_{k}": v for k, v in vsplit.items()},
                      "lr": opt.param_groups[0]["lr"]})
 
         improved = vm["rmse"] < best - cfg.min_delta
@@ -532,11 +670,19 @@ def run_fold(fold_i, seed, tr, va, te, info, pairs, graphs,
             torch.save({"model_state": model.state_dict()}, ckpt)
         else:
             pat += 1
+
+        if vsplit:
+            w = vsplit["pcc_within_drug_mean"]
+            if np.isfinite(w) and w > best_w + cfg.min_delta:
+                best_w, best_w_ep = float(w), ep
+                torch.save({"model_state": model.state_dict()}, ckpt_w)
+
         if wb:
             wb.log({"epoch": ep, "train/loss": trl, "val/loss": vl_loss,
                     **{f"val/{k}": v for k, v in vm.items()},
+                    **{f"val/{k}": v for k, v in vsplit.items()},
                     "patience": pat}, step=ep)
-        if not improved and pat >= cfg.patience:
+        if cfg.patience > 0 and not improved and pat >= cfg.patience:
             print(f"   early stop @ {ep}")
             break
 
@@ -545,17 +691,49 @@ def run_fold(fold_i, seed, tr, va, te, info, pairs, graphs,
         w.writeheader()
         w.writerows(hist)
 
+    # ── ΔΙΑΓΝΩΣΤΙΚΟ: test με τα βάρη του ΤΕΛΕΥΤΑΙΟΥ epoch, πριν φορτωθεί το
+    # checkpoint. Η σύγκριση final vs best απαντά αν το early stopping βοηθά
+    # ή βλάπτει: αν το final RMSE είναι σταθερά καλύτερο, το val set είναι
+    # πολύ μικρό για να διαλέγει epoch και το patience κόβει πρόωρα.
+    _, fm, _, _ = evaluate(model, sl, loss_fn, device)
+    log(f"   final (ep {len(hist)}) RMSE {fm['rmse']:.4f} | PCC {fm['pcc']:.4f}")
+
     model.load_state_dict(torch.load(ckpt, map_location=device,
                                      weights_only=False)["model_state"])
     _, tm, pred, true = evaluate(model, sl, loss_fn, device)
     np.save(os.path.join(fdir, "test_pred.npy"), pred)
     np.save(os.path.join(fdir, "test_true.npy"), true)
+    # δείκτες γραμμών του pairs για το test — επιτρέπουν ανάλυση ανά φάρμακο /
+    # ανά κύτταρο χωρίς νέο inference. Η σειρά ταυτίζεται με pred/true, γιατί
+    # ο test DataLoader τρέχει με shuffle=False.
+    np.save(os.path.join(fdir, "test_idx.npy"), np.asarray(te))
 
     log(f"   TEST  PCC {tm['pcc']:.4f} | SPM {tm['spm']:.4f} | "
         f"RMSE {tm['rmse']:.4f} | R² {tm['r2']:.4f}")
 
+    # ── test και στο checkpoint που επιλέχθηκε με val within-drug PCC ──
+    wm: Dict[str, float] = {}
+    if best_w_ep > 0 and os.path.exists(ckpt_w):
+        if best_w_ep == best_ep:
+            wm = dict(tm)        # ίδιο checkpoint, μην ξαναϋπολογίζεις
+        else:
+            model.load_state_dict(torch.load(ckpt_w, map_location=device,
+                                             weights_only=False)["model_state"])
+            _, wm, wpred, wtrue = evaluate(model, sl, loss_fn, device)
+            np.save(os.path.join(fdir, "test_pred_within.npy"), wpred)
+            np.save(os.path.join(fdir, "test_true_within.npy"), wtrue)
+        log(f"   TEST@within (ep {best_w_ep}, val within {best_w:.4f}) "
+            f"PCC {wm['pcc']:.4f} | RMSE {wm['rmse']:.4f} | R² {wm['r2']:.4f}")
+
     res = {**info, "best_epoch": best_ep, "n_epochs": len(hist),
-           **{f"test_{k}": v for k, v in tm.items()}}
+           "best_val_rmse": float(best),
+           "best_within_epoch": best_w_ep,
+           "best_val_within_drug": (float(best_w) if np.isfinite(best_w)
+                                    else float("nan")),
+           "early_stopped": bool(cfg.patience > 0 and len(hist) < cfg.epochs),
+           **{f"test_{k}": v for k, v in tm.items()},
+           **{f"within_{k}": v for k, v in wm.items()},
+           **{f"final_{k}": v for k, v in fm.items()}}
     json.dump(res, open(os.path.join(fdir, "metrics.json"), "w"), indent=2)
 
     if wb:
@@ -572,7 +750,95 @@ def run_fold(fold_i, seed, tr, va, te, info, pairs, graphs,
 # ════════════════════════════════════════════════════════════════
 # Συγκεντρωτικά
 # ════════════════════════════════════════════════════════════════
-METRIC_KEYS = ["test_pcc", "test_spm", "test_rmse", "test_r2", "test_mae"]
+METRIC_KEYS = ["test_pcc", "test_spm", "test_rmse", "test_r2", "test_mae",
+               "final_pcc", "final_spm", "final_rmse", "final_r2", "final_mae",
+               # test μετρικές στο checkpoint που διάλεξε το val within-drug PCC
+               "within_pcc", "within_spm", "within_rmse", "within_r2",
+               "within_mae", "best_within_epoch", "best_val_within_drug"]
+
+
+def checkpoint_report(df: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Παίζει ρόλο ΠΟΙΟ κριτήριο διαλέγει το checkpoint;
+
+    Σύγκριση κατά ζεύγη (ανά fold) του checkpoint που επιλέχθηκε με val RMSE
+    έναντι εκείνου που επιλέχθηκε με val within-drug PCC. Αν τα epochs
+    συμπίπτουν σχεδόν πάντα, το ζήτημα δεν υπάρχει και αρκεί το RMSE. Αν
+    αποκλίνουν, τότε τα cell-side ablations πρέπει να κρίνονται στο δεύτερο.
+    """
+    need = {"best_epoch", "best_within_epoch", "test_pcc", "within_pcc"}
+    if not need.issubset(df.columns):
+        return {}
+    e1 = df["best_epoch"].to_numpy(dtype=float)
+    e2 = df["best_within_epoch"].to_numpy(dtype=float)
+    ok = ~(np.isnan(e1) | np.isnan(e2)) & (e2 > 0)
+    if ok.sum() < 3:
+        return {}
+    e1, e2 = e1[ok], e2[ok]
+    rep: Dict[str, Any] = {
+        "n_runs": int(ok.sum()),
+        "n_same_epoch": int((e1 == e2).sum()),
+        "mean_abs_epoch_gap": float(np.abs(e2 - e1).mean()),
+        "median_epoch_gap": float(np.median(e2 - e1)),
+    }
+    for m in ("pcc", "rmse", "r2"):
+        a = df[f"test_{m}"].to_numpy(dtype=float)[ok]
+        b = df[f"within_{m}"].to_numpy(dtype=float)[ok]
+        good = ~(np.isnan(a) | np.isnan(b))
+        if good.sum() < 3:
+            continue
+        d = b[good] - a[good]
+        rep[f"{m}_at_rmse_ckpt"] = float(a[good].mean())
+        rep[f"{m}_at_within_ckpt"] = float(b[good].mean())
+        rep[f"{m}_mean_diff"] = float(d.mean())
+        if good.sum() >= 6 and np.any(d != 0):
+            try:
+                rep[f"{m}_wilcoxon_p"] = float(wilcoxon(b[good], a[good]).pvalue)
+            except Exception:
+                pass
+    return rep
+
+
+def early_stop_report(df: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Σύγκριση των test μετρικών στα βάρη του best_epoch έναντι του τελευταίου
+    epoch, κατά ζεύγη ανά run. Αρνητική διαφορά σημαίνει ότι το τελευταίο epoch
+    είναι καλύτερο, δηλαδή ότι το early stopping έκοψε πρόωρα.
+    """
+    if "final_rmse" not in df or "test_rmse" not in df:
+        return {}
+    b = df["test_rmse"].to_numpy(dtype=float)     # βάρη best_epoch
+    f = df["final_rmse"].to_numpy(dtype=float)    # βάρη τελευταίου epoch
+    ok = ~(np.isnan(b) | np.isnan(f))
+    b, f = b[ok], f[ok]
+    if len(b) < 3:
+        return {}
+
+    d = f - b
+    n_better = int((d < 0).sum())
+    rep: Dict[str, Any] = {
+        "n_runs": int(len(b)),
+        "rmse_at_best": float(b.mean()),
+        "rmse_at_final": float(f.mean()),
+        "mean_diff": float(d.mean()),
+        "sd_diff": float(d.std(ddof=1)) if len(d) > 1 else 0.0,
+        "n_final_better": n_better,
+        "wilcoxon_p": None,
+    }
+    if len(b) >= 6 and np.any(d != 0):
+        try:
+            rep["wilcoxon_p"] = float(wilcoxon(f, b).pvalue)
+        except Exception:
+            pass
+
+    frac = n_better / len(b)
+    if d.mean() < 0 and frac > 0.6:
+        rep["verdict"] = "premature"
+    elif d.mean() > 0 and frac < 0.4:
+        rep["verdict"] = "helps"
+    else:
+        rep["verdict"] = "unclear"
+    return rep
 
 
 def summarise(results: List[dict], cfg: Config, base_dir: str, group: str):
@@ -599,10 +865,17 @@ def summarise(results: List[dict], cfg: Config, base_dir: str, group: str):
             var[f"{k}_sd_between_seeds"] = float(per_seed.std(ddof=1))
             var[f"{k}_sd_between_folds"] = float(per_fold.std(ddof=1))
 
+    es = early_stop_report(df)
+    ck = checkpoint_report(df)
+
     out = {"group": group, "split_type": cfg.split_type,
-           "n_folds": cfg.n_folds, "seeds": list(cfg.seeds),
+           "n_folds": cfg.n_folds, "val_folds": cfg.val_folds,
+           "patience": cfg.patience,
+           "seeds": list(cfg.seeds),
            "top_k_genes": cfg.top_k_genes, "n_runs": len(results),
            "aggregate": agg, "variance_decomposition": var,
+           "early_stopping": es,
+           "checkpoint_criterion": ck,
            "per_run": results}
     json.dump(out, open(os.path.join(base_dir, "summary.json"), "w"), indent=2)
     df.to_csv(os.path.join(base_dir, "per_run.csv"), index=False)
@@ -627,6 +900,36 @@ def summarise(results: List[dict], cfg: Config, base_dir: str, group: str):
         print("\n  ανάλυση διασποράς:")
         for k, v in var.items():
             print(f"    {k:34s} {v:.4f}")
+
+    if ck:
+        print("\n  κριτήριο checkpoint — val RMSE έναντι val within-drug PCC:")
+        print(f"    ίδιο epoch σε {ck['n_same_epoch']}/{ck['n_runs']} runs "
+              f"| μέση |απόσταση| {ck['mean_abs_epoch_gap']:.1f} epochs")
+        for m, lbl in (("pcc", "PCC"), ("rmse", "RMSE"), ("r2", "R²")):
+            if f"{m}_mean_diff" in ck:
+                p = ck.get(f"{m}_wilcoxon_p")
+                print(f"    {lbl:>5}  @RMSE {ck[f'{m}_at_rmse_ckpt']:.4f} "
+                      f"-> @within {ck[f'{m}_at_within_ckpt']:.4f} "
+                      f"({ck[f'{m}_mean_diff']:+.4f}"
+                      + (f", p={p:.4f})" if p is not None else ")"))
+
+    if es:
+        print("\n  early stopping — best_epoch έναντι τελευταίου epoch:")
+        print(f"    RMSE στο best_epoch   {es['rmse_at_best']:.4f}")
+        print(f"    RMSE στο τελευταίο    {es['rmse_at_final']:.4f}")
+        print(f"    διαφορά (final-best)  {es['mean_diff']:+.4f} "
+              f"± {es['sd_diff']:.4f}")
+        print(f"    runs όπου το final είναι καλύτερο: "
+              f"{es['n_final_better']}/{es['n_runs']}")
+        if es.get("wilcoxon_p") is not None:
+            print(f"    Wilcoxon κατά ζεύγη: p = {es['wilcoxon_p']:.4f}")
+        if es["verdict"] == "premature":
+            print("    => το early stopping ΚΟΒΕΙ ΠΡΟΩΡΑ· το val set είναι "
+                  "πολύ μικρό για να διαλέγει epoch")
+        elif es["verdict"] == "helps":
+            print("    => το early stopping βοηθά· το μοντέλο υπερεκπαιδεύεται")
+        else:
+            print("    => δεν προκύπτει σαφής διαφορά")
     print("\nΓΙΑ ΤΗ ΔΙΑΤΡΙΒΗ:")
     print(f"  PCC  = {agg.get('test_pcc_mean', float('nan')):.3f} ± "
           f"{agg.get('test_pcc_std', float('nan')):.3f}")
@@ -657,16 +960,32 @@ def main() -> None:
     ap.add_argument("--split", default="blind_drug",
                     choices=["blind_drug", "blind_cell"])
     ap.add_argument("--folds", type=int, default=10)
+    ap.add_argument("--val-folds", type=int, default=1,
+                    help="πόσα fold στο validation (1 = ως τώρα). "
+                         "Χρειάζεται --folds >= val_folds + 2")
     ap.add_argument("--seeds", type=int, nargs="+", default=[44, 42, 7])
     ap.add_argument("--genes", type=int, default=1000)
     ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--patience", type=int, default=20,
+                    help="0 ή αρνητικό = χωρίς early stopping, "
+                         "πλήρη epochs (διαγνωστικό)")
     ap.add_argument("--only-folds", type=int, nargs="*", default=None)
     ap.add_argument("--no-wandb", action="store_true")
+    ap.add_argument("--no-folds-file", action="store_true",
+                    help="ΜΗΝ διαβάσεις/γράψεις το folds_*.json — η ανάθεση "
+                         "group->fold ξαναϋπολογίζεται από τον seed. Μόνο για "
+                         "απομονωμένες δοκιμές· σπάει τη σύγκριση μοντέλων")
+    ap.add_argument("--no-val-decomp", action="store_true",
+                    help="μην υπολογίζεις τη διάσπαση εντός/μεταξύ φαρμάκων "
+                         "στο val ανά epoch")
     a = ap.parse_args()
 
     cfg = Config(data_dir=a.data, split_type=a.split, n_folds=a.folds,
-                 seeds=tuple(a.seeds), top_k_genes=a.genes, epochs=a.epochs,
-                 use_wandb=not a.no_wandb)
+                 val_folds=a.val_folds, seeds=tuple(a.seeds),
+                 top_k_genes=a.genes, epochs=a.epochs, patience=a.patience,
+                 use_wandb=not a.no_wandb,
+                 use_folds_file=not a.no_folds_file,
+                 log_val_decomp=not a.no_val_decomp)
     if a.only_folds is not None:
         cfg.folds_to_run = tuple(a.only_folds)
 
@@ -676,7 +995,9 @@ def main() -> None:
     cfg.data_dir = os.path.abspath(os.path.join(here, cfg.data_dir))
 
     group = (f"{cfg.run_tag}_{cfg.split_type}_g{cfg.top_k_genes}"
-             f"_k{cfg.n_folds}")
+             f"_k{cfg.n_folds}"
+             + (f"_v{cfg.val_folds}" if cfg.val_folds != 1 else "")
+             + ("_nostop" if cfg.patience <= 0 else ""))
     base_dir = os.path.join(cfg.results_dir,
                             f"{group}_{time.strftime('%Y%m%d_%H%M%S')}")
     os.makedirs(base_dir, exist_ok=True)
@@ -684,12 +1005,17 @@ def main() -> None:
 
     log(f"data   : {cfg.data_dir}")
     log(f"out    : {base_dir}")
-    log(f"split  : {cfg.split_type} | folds {cfg.n_folds} | seeds {cfg.seeds}")
+    log(f"split  : {cfg.split_type} | folds {cfg.n_folds} "
+        f"(val {cfg.val_folds}) | seeds {cfg.seeds}")
+    log(f"epochs : {cfg.epochs} | patience "
+        + (f"{cfg.patience}" if cfg.patience > 0
+           else "απενεργοποιημένο (πλήρη epochs)"))
     log(f"genes  : top-{cfg.top_k_genes}")
     log(f"device : {device}" + (f" ({torch.cuda.get_device_name(0)})"
                                 if device.type == "cuda" else ""))
 
     pairs, X, genes = load_dataset(cfg.data_dir)
+
     graphs = build_graph_cache(cfg, sorted(pairs["canon"].unique()))
 
     bad = {s for s, v in graphs.items() if v[0] is None}
@@ -716,7 +1042,7 @@ def main() -> None:
     total = len(cfg.seeds) * len(todo_f)
 
     for seed in cfg.seeds:
-        folds = make_folds(pairs, cfg, seed)
+        folds = make_folds(pairs, cfg, seed, assign_path=folds_file_path(cfg, seed))
         for i in todo_f:
             tr, va, te, info = folds[i]
             results.append(run_fold(i, seed, tr, va, te, info, pairs, graphs,

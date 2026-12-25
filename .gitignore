@@ -30,3 +30,4 @@ slurm/logs/
 **/slurm/logs/
 **/cache_raw/*.csv
 !**/cache_raw/pubchem_smiles.json
+!**/test_idx*.npy
